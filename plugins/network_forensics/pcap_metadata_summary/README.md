@@ -10,6 +10,18 @@ Parses a `.pcap`/`.pcapng` capture (via `scapy`, or `dpkt` in `--fast` mode) int
 - DNS queries/responses, HTTP requests, TLS handshakes (with SNI)
 - OT/ICS protocol transactions — Modbus, DNP3, S7comm, EtherNet/IP-CIP, OPC-UA, BACnet, IEC-104
 - Cleartext credential exposure (FTP, Telnet, HTTP basic auth, etc.)
+- IPv4/TCP header anomalies (see below)
+
+## IPv4/TCP Header Anomalies
+
+`header_anomalies.py` is one rule engine used by the scapy parser, the dpkt parser and the Zeek loader. Every match is kept (no cap, no sampling) with exact time, addresses, ports and option bytes in hex. Load prints one line: `IPv4/TCP header anomalies: N (...)`.
+
+- Per packet: IP options present, LSRR/SSRR, Record Route, Timestamp, security options (SEC/E-SEC/CIPSO), malformed options or header lengths, kernel-pointer-like 8-byte values in IP/TCP options, tiny and overlapping fragments, NULL/XMAS/SYN+FIN/SYN+RST/FIN+RST, SYN with data, LAND, martian source, TCP port 0, bad TCP data offset, IP reserved bit.
+- Correlated: repeated SYNs with options on one flow, SYNs with options sprayed over ≥3 source ports, SYN-ACK security token different from its own SYN, SYN-ACK option bytes equal to a **different** flow's SYN (`cross_flow_option_reuse`).
+- Zeek: the script-only package `zeek/eventmill-ipv4hdr` writes `ipv4_header.log` (frame bytes of pre-selected packets plus a `summary` row at `zeek_done`). The loader runs those rows through the same engine. If the log is missing the source is marked **not observable** — never "none found". Non-first fragments are not observable on the Zeek path. Local use: `zeek -r file.pcap LogAscii::use_json=T local plugins/network_forensics/pcap_metadata_summary/zeek/eventmill-ipv4hdr/scripts`.
+- `weird.log` is kept in full (every row and field).
+
+Findings are indicators, not proof of compromise.
 
 Modes: `load`, `summary`, `conversations`, `dns`, `http`, `tls`, `timeline`, `ioc`, `networks`.
 

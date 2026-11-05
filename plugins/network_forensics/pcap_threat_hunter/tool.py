@@ -113,7 +113,8 @@ class PcapThreatHunter:
     def validate_inputs(self, payload: dict[str, Any]) -> ValidationResult:
         errors: list[str] = []
         hunt = payload.get("hunt")
-        valid_hunts = ("talkers", "ports", "beacons", "dns", "tls", "lateral", "exfil")
+        valid_hunts = ("talkers", "ports", "beacons", "dns", "tls", "lateral", "exfil",
+                       "headers")
         if not hunt:
             errors.append("'hunt' is required.")
         elif hunt not in valid_hunts:
@@ -137,6 +138,10 @@ class PcapThreatHunter:
                 message="No PCAP loaded. Use 'load <file>' or 'run pcap_metadata_summary {\"mode\": \"load\", ...}' first.",
             )
 
+        return self.run_hunt(session, payload)
+
+    def run_hunt(self, session: Any, payload: dict[str, Any]) -> ToolResult:
+        """Run one hunt against *session* (e.g. a focus-filtered copy)."""
         hunt = payload["hunt"]
         dispatch = {
             "talkers": self._hunt_talkers,
@@ -146,6 +151,7 @@ class PcapThreatHunter:
             "tls": self._hunt_tls,
             "lateral": self._hunt_lateral,
             "exfil": self._hunt_exfil,
+            "headers": self._hunt_headers,
         }
 
         try:
@@ -161,12 +167,89 @@ class PcapThreatHunter:
         hunt = data.get("hunt", "?")
         summary = data.get("summary_text", "")
         if summary:
+            # Header findings are never truncated: every packet is evidence
+            if hunt == "headers":
+                return summary
             # Truncate for LLM context
             return summary[:3000] if len(summary) > 3000 else summary
 
         findings = data.get("findings", [])
         severity = data.get("severity", "info")
         return f"Hunt '{hunt}' ({severity}): {len(findings)} finding(s)"
+
+    # ===================================================================
+    # hunt_headers
+    # ===================================================================
+
+    def _hunt_headers(self, session: Any, payload: dict) -> ToolResult:
+        """Every IPv4/TCP header anomaly plus the full Zeek weird.log."""
+        from plugins.network_forensics.pcap_metadata_summary.header_anomalies import (
+            SEVERITY_ORDER,
+            count_line,
+            format_finding,
+        )
+
+        findings = list(getattr(session, "header_anomalies", None) or [])
+        status = dict(getattr(session, "header_anomaly_status", None) or {})
+        weird = list(getattr(session, "_zeek_weird", None) or [])
+        rank = {s: i for i, s in enumerate(SEVERITY_ORDER)}
+        findings.sort(key=lambda f: (rank.get(f["severity"], 9), f["ts"] or 0))
+
+        lines = ["=" * 60, "IPv4/TCP HEADER ANOMALIES", "=" * 60,
+                 count_line(findings, status)]
+        for source, state in sorted(status.items()):
+            lines.append(f"  source {source}: {state}")
+        gaps = sorted(s for s, st in status.items() if st != "inspected")
+        if not status:
+            lines.append("⚠️  No source was inspected for header anomalies — "
+                         "this is NOT a clean result.")
+        elif gaps:
+            lines.append(
+                f"⚠️  Header anomalies NOT observable for {', '.join(gaps)} "
+                "(Zeek run without the eventmill-ipv4hdr package). Absence of "
+                "findings there is NOT a clean result."
+            )
+        if any(s.startswith("zeek:") for s in status):
+            lines.append("  Note: on Zeek sources, non-first IP fragments are not "
+                         "observable (fragment rules apply to pcap sources only).")
+        lines.append("")
+        for f in findings:
+            lines.append(format_finding(f))
+
+        if weird:
+            lines.append("")
+            lines.append("=" * 60)
+            lines.append(f"ZEEK weird.log — {len(weird)} entries (all shown)")
+            lines.append("=" * 60)
+            for w in sorted(weird, key=lambda w: w.get("ts") or 0):
+                ts = w.get("ts")
+                ts_s = f"{ts:.6f}" if isinstance(ts, (int, float)) else "-"
+                src = f"{w.get('src') or '-'}:{w.get('sport') if w.get('sport') is not None else '-'}"
+                dst = f"{w.get('dst') or '-'}:{w.get('dport') if w.get('dport') is not None else '-'}"
+                lines.append(
+                    f"ts={ts_s} uid={w.get('uid') or '-'} {src} -> {dst} "
+                    f"name={w.get('name', '')} addl={w.get('addl') or '-'} "
+                    f"notice={w.get('notice', False)} peer={w.get('peer') or '-'} "
+                    f"source={w.get('source') or '-'}"
+                )
+
+        severity = "info"
+        for sev in SEVERITY_ORDER:
+            if any(f["severity"] == sev for f in findings):
+                severity = sev
+                break
+
+        return ToolResult(
+            ok=True,
+            result={
+                "hunt": "headers",
+                "findings": findings,
+                "weird": weird,
+                "observability": status,
+                "summary_text": "\n".join(lines),
+                "severity": severity,
+            },
+        )
 
     # ===================================================================
     # hunt_talkers

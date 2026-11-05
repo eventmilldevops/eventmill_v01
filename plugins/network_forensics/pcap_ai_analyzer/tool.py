@@ -41,6 +41,28 @@ class ValidationResult:
 
 
 # ---------------------------------------------------------------------------
+# IPv4/TCP header anomaly guidance (appended to every system identity)
+# ---------------------------------------------------------------------------
+
+HEADER_ANOMALY_GUIDANCE = """
+IPv4/TCP HEADER ANOMALY RULES:
+- Header findings (IP options, source routing, malformed options, kernel-pointer-like
+  option bytes, illegal TCP flags, fragments, martian sources, cross-flow SYN-ACK option
+  reuse) are INDICATORS. An exploit attempt is not a compromise, and option bytes that
+  look like a leaked kernel pointer are not proof the kernel leaked memory. Say what the
+  bytes show and what host evidence (kernel logs, crash dumps, patch level) would
+  confirm it.
+- If a source is listed as NOT observable for header anomalies (e.g. a Zeek session
+  without ipv4_header.log), do NOT call it clean. State that header-level checks could
+  not be done for that source.
+- Quote exact timestamps, addresses, ports and hex option bytes from the data.
+- REPORTING: If the data has an "IPv4/TCP HEADER ANOMALIES" section, your report MUST
+  include a "Header Anomalies" subsection: total count by severity, the critical/high
+  findings with their exact evidence, any NOT observable sources, and notable weird.log
+  entries. If the count is 0 and every source was inspected, say so in one line.
+"""
+
+# ---------------------------------------------------------------------------
 # PCAP System Identity (shared across all prompt tiers)
 # ---------------------------------------------------------------------------
 
@@ -74,7 +96,7 @@ ORGANIZATION IP CLASSIFICATION RULE:
   Do NOT flag traffic from these IPs as external threats or suspicious.
 - Only flag IPs that are BOTH outside RFC1918 AND outside the listed organization ranges.
 - Label organization IPs as "ORG" not "EXT" in your analysis.
-"""
+""" + HEADER_ANOMALY_GUIDANCE
 
 # ---------------------------------------------------------------------------
 # OT / ICS System Identity
@@ -123,7 +145,15 @@ ORGANIZATION IP CLASSIFICATION RULE:
 - Only flag traffic from IPs that are BOTH outside RFC1918 AND outside the listed
   organization ranges as truly external.
 - When referencing organization IPs, label them as "ORG (organization-owned)" not "EXT".
-"""
+
+OT VIEW OF HEADER ANOMALIES:
+- Many PLCs, RTUs and safety controllers run small, rarely patched IP stacks. Malformed
+  options, illegal flag sets, LAND and overlapping fragments sent to them can crash or
+  hang the device (availability and safety impact), even with no exploit goal.
+- Header anomalies sourced from or aimed at OT devices weigh more than on IT segments.
+  Note the Purdue level of both ends where known.
+- A legacy field device emitting odd headers is more often a firmware quirk than an attack.
+""" + HEADER_ANOMALY_GUIDANCE
 
 # ---------------------------------------------------------------------------
 # Prompt templates (three tiers)
@@ -490,7 +520,19 @@ ORGANIZATION IP CLASSIFICATION RULE:
   addresses owned by the organization (e.g., partner links, AESO monitoring, SCADA WAN).
 - IPs within these ranges MUST be classified as INTERNAL/ORG — NOT external.
 - Label organization IPs as "ORG" not "EXT" in your analysis.
-"""
+
+NETOPS VIEW OF HEADER ANOMALIES:
+- Packets with IP options are punted to the router CPU (slow path) on most platforms;
+  a steady flow of them can raise control-plane CPU and cause drops.
+- Tiny or overlapping fragments point to MTU/PMTUD problems or broken middleboxes
+  before they point to evasion; correlate with the fragmentation rate and ICMP errors.
+- Martian sources (127/8, 0/8, 224/4, 240/4) on the wire mean missing uRPF or bogon
+  filtering, NAT leaks or misrouting — name the ingress point to fix.
+- Malformed options, bad TCP data offsets and the reserved bit usually come from a
+  buggy stack, NIC offload or middlebox; identify the emitting hosts.
+- Recommend the network control that addresses it (e.g. drop IP options at the edge:
+  nftables `ip hdrlength gt 5 drop`, Cisco `ip options drop`), noting the side effects.
+""" + HEADER_ANOMALY_GUIDANCE
 
 # ---------------------------------------------------------------------------
 # Network Operations Prompt templates (three tiers)
@@ -705,6 +747,7 @@ ANALYSIS TASKS:
    - HSRP/VRRP failover count
    - OSPF dead neighbor events, LSUpdate burst count
    - EIGRP query count, SIA risk level
+   - IPv4/TCP header anomaly count by severity (and any NOT observable sources)
    Present each KPI with: current value, typical healthy range, and status
    (GREEN/YELLOW/RED).
 3. PROBLEM AREAS: For each identified issue (including routing loops and control
@@ -756,6 +799,7 @@ MODE_CONFIG: dict[str, tuple[str, str | None, str | None]] = {
     "hunt_tls": (THREAT_HUNT_PROMPT, "tls", None),
     "hunt_lateral": (THREAT_HUNT_PROMPT, "lateral", None),
     "hunt_exfil": (REPORTING_PROMPT, "exfil", None),
+    "hunt_headers": (THREAT_HUNT_PROMPT, "headers", None),
     "report": (REPORTING_PROMPT, None, None),
     # OT / ICS modes
     "ot_triage": (OT_TRIAGE_PROMPT, None, PCAP_OT_SYSTEM_IDENTITY),
@@ -2467,6 +2511,40 @@ class PcapAiAnalyzer:
                 f" = ~{est_total_tokens:,} total (pre-call)"
             )
 
+            # Token gate: no LLM call above the caller's limit unless
+            # allow_large_prompt is set. Not an error — the static output
+            # is still returned.
+            from framework.plugins.token_gate import (
+                ALLOW_LARGE_PROMPT_FLAG,
+                TOKEN_LIMIT_EXCEEDED,
+                gate_blocks,
+                input_token_limit,
+            )
+            if gate_blocks(est_input_tokens, payload, context):
+                limit = input_token_limit(context)
+                gate_msg = (
+                    f"LLM call skipped: ~{est_input_tokens:,} estimated input "
+                    f"tokens exceeds the {limit:,} limit. Re-run with "
+                    f"--{ALLOW_LARGE_PROMPT_FLAG} true to send it anyway."
+                )
+                print(f"  \u26d4 {gate_msg}")
+                return ToolResult(
+                    ok=True,
+                    message=gate_msg,
+                    result={
+                        "mode": mode,
+                        "status": TOKEN_LIMIT_EXCEEDED,
+                        "estimated_input_tokens": est_input_tokens,
+                        "token_limit": limit,
+                        "condition_orange": condition_orange,
+                        "static_output": static_output,
+                        "ai_analysis": None,
+                        "combined_output": (
+                            (static_output or "") + f"\n\n[{gate_msg}]"
+                        ),
+                    },
+                )
+
             # Step 4: Query LLM
             response = context.llm_query.query_text(
                 prompt=prompt,
@@ -2692,6 +2770,25 @@ class PcapAiAnalyzer:
             if src in focus_ips or dst in focus_ips:
                 filtered.conv_health[key] = health
 
+        # Header anomalies: keep a finding if the packet or any flow it is
+        # correlated with (e.g. cross-flow option reuse) involves a focus IP
+        def _hdr_match(f: dict) -> bool:
+            if f.get("src") in focus_ips or f.get("dst") in focus_ips:
+                return True
+            return any(
+                r.get("src") in focus_ips or r.get("dst") in focus_ips
+                for r in f.get("related") or []
+            )
+
+        filtered.header_anomalies = [
+            f for f in getattr(session, "header_anomalies", None) or []
+            if _hdr_match(f)
+        ]
+        filtered._zeek_weird = [
+            w for w in getattr(session, "_zeek_weird", None) or []
+            if w.get("src") in focus_ips or w.get("dst") in focus_ips
+        ]
+
         # Update filename to indicate filtering
         ip_list = ", ".join(sorted(focus_ips)[:5])
         if len(focus_ips) > 5:
@@ -2843,7 +2940,7 @@ class PcapAiAnalyzer:
         if payload.get("hunt_payload"):
             hunt_payload.update(payload["hunt_payload"])
 
-        result = hunter.execute(hunt_payload, None)
+        result = hunter.run_hunt(session, hunt_payload)
         hunt_text = ""
         if result.ok and result.result:
             hunt_text = result.result.get("summary_text", "No output.")
@@ -3077,7 +3174,7 @@ class PcapAiAnalyzer:
         # --- Standard IT hunts (beacons, lateral, exfil) ---
         hunter = PcapThreatHunter()
 
-        beacons_result = hunter.execute({"hunt": "beacons"}, None)
+        beacons_result = hunter.run_hunt(session, {"hunt": "beacons"})
         if beacons_result.ok and beacons_result.result:
             beacon_text = beacons_result.result.get("summary_text", "")
             if beacon_text and "No C2 beaconing" not in beacon_text:
@@ -3086,7 +3183,7 @@ class PcapAiAnalyzer:
                 lines.append(f"{'=' * 60}")
                 lines.append(beacon_text)
 
-        lateral_result = hunter.execute({"hunt": "lateral"}, None)
+        lateral_result = hunter.run_hunt(session, {"hunt": "lateral"})
         if lateral_result.ok and lateral_result.result:
             lateral_text = lateral_result.result.get("summary_text", "")
             if lateral_text and "No lateral movement" not in lateral_text:
@@ -3211,7 +3308,7 @@ class PcapAiAnalyzer:
                         f"external peers: {peer_count}"
                     )
 
-        ports_result = hunter.execute({"hunt": "ports"}, None)
+        ports_result = hunter.run_hunt(session, {"hunt": "ports"})
         if ports_result.ok and ports_result.result:
             port_text = ports_result.result.get("summary_text", "")
             if port_text:
@@ -3219,6 +3316,8 @@ class PcapAiAnalyzer:
                 lines.append("Port Analysis")
                 lines.append(f"{'=' * 60}")
                 lines.append(port_text)
+
+        lines.append(PcapAiAnalyzer._header_anomaly_section(session))
 
         return "\n".join(lines)
 
@@ -4660,6 +4759,8 @@ class PcapAiAnalyzer:
                 lines.append("  No VLAN tags detected in capture")
                 lines.append(f"  Untagged frames: {session.untagged_frame_count:,}")
 
+        lines.append(PcapAiAnalyzer._header_anomaly_section(session))
+
         return "\n".join(lines)
 
     @staticmethod
@@ -4714,7 +4815,25 @@ class PcapAiAnalyzer:
         if not netops and session.cleartext_creds:
             lines.append(f"⚠️  Cleartext credentials: {len(session.cleartext_creds)} detection(s)")
 
+        from plugins.network_forensics.pcap_metadata_summary.header_anomalies import (
+            count_line,
+        )
+        lines.append("⚠️  " + count_line(
+            getattr(session, "header_anomalies", None) or [],
+            getattr(session, "header_anomaly_status", None) or {},
+        ))
+
         return "\n".join(lines)
+
+    @staticmethod
+    def _header_anomaly_section(session: Any) -> str:
+        """Every header anomaly and weird.log row for *session*, uncapped."""
+        from plugins.network_forensics.pcap_threat_hunter.tool import PcapThreatHunter
+
+        result = PcapThreatHunter().run_hunt(session, {"hunt": "headers"})
+        if result.ok and result.result:
+            return "\n" + result.result.get("summary_text", "")
+        return f"\nHeader anomaly hunt failed: {result.message}"
 
     @staticmethod
     def _build_comprehensive_summary(session: Any, header: str) -> str:
@@ -4726,7 +4845,7 @@ class PcapAiAnalyzer:
 
         # --- Top Talkers ---
         hunter = PcapThreatHunter()
-        talkers_result = hunter.execute({"hunt": "talkers", "top_n": 15}, None)
+        talkers_result = hunter.run_hunt(session, {"hunt": "talkers", "top_n": 15})
         if talkers_result.ok and talkers_result.result:
             lines.append("\n" + talkers_result.result.get("summary_text", ""))
 
@@ -4756,7 +4875,7 @@ class PcapAiAnalyzer:
                 )
 
         # --- Port Analysis ---
-        ports_result = hunter.execute({"hunt": "ports"}, None)
+        ports_result = hunter.run_hunt(session, {"hunt": "ports"})
         if ports_result.ok and ports_result.result:
             port_text = ports_result.result.get("summary_text", "")
             if port_text:
@@ -4766,7 +4885,7 @@ class PcapAiAnalyzer:
                 lines.append(port_text)
 
         # --- Beaconing Check ---
-        beacons_result = hunter.execute({"hunt": "beacons"}, None)
+        beacons_result = hunter.run_hunt(session, {"hunt": "beacons"})
         if beacons_result.ok and beacons_result.result:
             beacon_text = beacons_result.result.get("summary_text", "")
             if beacon_text and "No C2 beaconing" not in beacon_text:
@@ -4777,7 +4896,7 @@ class PcapAiAnalyzer:
 
         # --- DNS Summary ---
         if session.dns_queries:
-            dns_result = hunter.execute({"hunt": "dns"}, None)
+            dns_result = hunter.run_hunt(session, {"hunt": "dns"})
             if dns_result.ok and dns_result.result:
                 dns_text = dns_result.result.get("summary_text", "")
                 if dns_text and "No DNS anomalies" not in dns_text:
@@ -4788,7 +4907,7 @@ class PcapAiAnalyzer:
 
         # --- TLS Summary ---
         if session.tls_handshakes:
-            tls_result = hunter.execute({"hunt": "tls"}, None)
+            tls_result = hunter.run_hunt(session, {"hunt": "tls"})
             if tls_result.ok and tls_result.result:
                 tls_text = tls_result.result.get("summary_text", "")
                 if tls_text:
@@ -4798,7 +4917,7 @@ class PcapAiAnalyzer:
                     lines.append(tls_text)
 
         # --- Exfil Check ---
-        exfil_result = hunter.execute({"hunt": "exfil"}, None)
+        exfil_result = hunter.run_hunt(session, {"hunt": "exfil"})
         if exfil_result.ok and exfil_result.result:
             exfil_text = exfil_result.result.get("summary_text", "")
             if exfil_text and "No data exfiltration" not in exfil_text:
@@ -4808,7 +4927,7 @@ class PcapAiAnalyzer:
                 lines.append(exfil_text)
 
         # --- Lateral Movement ---
-        lateral_result = hunter.execute({"hunt": "lateral"}, None)
+        lateral_result = hunter.run_hunt(session, {"hunt": "lateral"})
         if lateral_result.ok and lateral_result.result:
             lateral_text = lateral_result.result.get("summary_text", "")
             if lateral_text and "No lateral movement" not in lateral_text:
@@ -4816,5 +4935,8 @@ class PcapAiAnalyzer:
                 lines.append("Lateral Movement")
                 lines.append(f"{'=' * 60}")
                 lines.append(lateral_text)
+
+        # --- IPv4/TCP header anomalies + weird.log (all rows, no cap) ---
+        lines.append(PcapAiAnalyzer._header_anomaly_section(session))
 
         return "\n".join(lines)

@@ -11,6 +11,15 @@
       "type": "string",
       "description": "Human-readable hunt output for AI enhancement."
     },
+    "weird": {
+      "type": "array",
+      "items": { "type": "object" },
+      "description": "headers hunt: every Zeek weird.log row."
+    },
+    "observability": {
+      "type": "object",
+      "description": "headers hunt: source -> inspected / not_observable."
+    },
     "severity": {
       "type": "string",
       "enum": ["critical", "high", "medium", "low", "info"]

@@ -6,11 +6,20 @@
       "type": "string",
       "enum": [
         "triage_summary", "hunt_talkers", "hunt_beacons", "hunt_dns",
-        "hunt_tls", "hunt_lateral", "hunt_exfil", "report",
+        "hunt_tls", "hunt_lateral", "hunt_exfil", "hunt_headers", "report",
         "ot_triage", "ot_threat_hunt", "ot_report",
         "netops_triage", "netops_health", "netops_report"
       ],
       "description": "AI analysis mode to execute."
+    },
+    "focus_ips": {
+      "type": "string",
+      "description": "Comma-separated IPs. Restricts every section (including header anomalies and weird.log) to traffic involving these hosts."
+    },
+    "allow_large_prompt": {
+      "type": "boolean",
+      "default": false,
+      "description": "Send the prompt even when its estimated input tokens exceed the limit (100,000 interactive, 1,000,000 headless)."
     },
     "condition_orange": {
       "type": "boolean",

@@ -1,0 +1,5 @@
+[package]
+description = Logs the frame bytes of IPv4 packets with anomalous IP/TCP headers to ipv4_header.log for EventMill's header anomaly engine.
+tags = eventmill, ipv4, tcp, ip options, log
+script_dir = scripts
+version = 1.0.0

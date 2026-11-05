@@ -280,6 +280,16 @@ class PcapSession:
         # Network discovery evidence (OSPF, DHCP, ARP, broadcast-inferred)
         self.network_evidence: List[Dict] = []
 
+        # IPv4/TCP header anomalies (header_anomalies.py). Never capped.
+        # header_anomaly_status maps a source (file or Zeek dir) to
+        # "inspected" or "not_observable" — an empty list only means "none
+        # found" for sources marked "inspected".
+        self.header_anomalies: List[Dict] = []
+        self.header_anomaly_status: Dict[str, str] = {}
+        self.header_packets_inspected: int = 0
+        # Zeek weird.log rows, every field kept (set by the Zeek loader)
+        self._zeek_weird: List[Dict] = []
+
     @property
     def unique_ips(self) -> set:
         """All unique IPs seen (src + dst)."""
@@ -474,6 +484,12 @@ class PcapSession:
         # Network discovery evidence
         self.network_evidence.extend(other.network_evidence)
 
+        # Header anomalies and weird.log — exempt from list caps
+        self.header_anomalies.extend(getattr(other, "header_anomalies", []))
+        self.header_anomaly_status.update(getattr(other, "header_anomaly_status", {}))
+        self.header_packets_inspected += getattr(other, "header_packets_inspected", 0)
+        self._zeek_weird.extend(getattr(other, "_zeek_weird", []))
+
         # --- New protocol fields ---
 
         # SCADA tags — merge dicts (add counts, extend samples)
@@ -645,6 +661,11 @@ def parse_pcap_file(file_path: str) -> PcapSession:
     _seen_ip_ids: Dict[Tuple[str, str, int, int], int] = {}  # (src, dst, proto, ip_id) -> ttl
     _seen_tcp_seqs: Dict[Tuple[str, str, int, int, int], int] = {}  # (src, dst, sport, dport, seq) -> payload_len
 
+    from plugins.network_forensics.pcap_metadata_summary.header_anomalies import (
+        HeaderAnomalyEngine,
+    )
+    hdr_engine = HeaderAnomalyEngine()
+
     with PcapReader(file_path) as reader:
         for pkt in reader:
             session.packet_count += 1
@@ -806,6 +827,11 @@ def parse_pcap_file(file_path: str) -> PcapSession:
             src_ip = ip_layer.src
             dst_ip = ip_layer.dst
             pkt_len = len(pkt)
+
+            # Header anomalies run on the original wire bytes, not a
+            # scapy re-serialisation that could normalise bad options.
+            _frame = getattr(pkt, "original", None) or bytes(pkt)
+            hdr_engine.inspect_frame(_frame, ts, src_ip, dst_ip)
 
             session.src_ips[src_ip] += 1
             session.dst_ips[dst_ip] += 1
@@ -1119,8 +1145,16 @@ def parse_pcap_file(file_path: str) -> PcapSession:
 
     # --- Post-process: detect BPDU starvation (gaps > max_age per source port) ---
     _compute_stp_bpdu_gaps(session)
+    _store_header_anomalies(session, hdr_engine)
 
     return session
+
+
+def _store_header_anomalies(session: "PcapSession", engine: Any) -> None:
+    """Copy an engine's findings onto the session and mark the file inspected."""
+    session.header_anomalies = engine.finalize()
+    session.header_packets_inspected = engine.packets_inspected
+    session.header_anomaly_status[session.filename or "pcap"] = "inspected"
 
 
 def _compute_stp_bpdu_gaps(session) -> None:
@@ -1181,6 +1215,11 @@ def parse_pcap_file_dpkt(file_path: str) -> PcapSession:
 
     # Suppress dpkt's internal deprecation warning about IP.off
     warnings.filterwarnings("ignore", message="IP.off is deprecated", category=UserWarning)
+
+    from plugins.network_forensics.pcap_metadata_summary.header_anomalies import (
+        HeaderAnomalyEngine,
+    )
+    hdr_engine = HeaderAnomalyEngine()
 
     with open(file_path, "rb") as f:
         try:
@@ -1348,6 +1387,8 @@ def parse_pcap_file_dpkt(file_path: str) -> PcapSession:
             src_ip = _ip_to_str(ip.src)
             dst_ip = _ip_to_str(ip.dst)
             pkt_len = len(buf)
+
+            hdr_engine.inspect_frame(buf, ts, src_ip, dst_ip)
 
             session.src_ips[src_ip] += 1
             session.dst_ips[dst_ip] += 1
@@ -1652,6 +1693,7 @@ def parse_pcap_file_dpkt(file_path: str) -> PcapSession:
 
     # --- Post-process: detect BPDU starvation (gaps > max_age per source port) ---
     _compute_stp_bpdu_gaps(session)
+    _store_header_anomalies(session, hdr_engine)
 
     return session
 
@@ -2419,6 +2461,12 @@ class PcapMetadataSummary:
         if s.cleartext_creds:
             lines.append(f"")
             lines.append(f"  ⚠️  Cleartext credentials detected: {len(s.cleartext_creds)}")
+
+        from plugins.network_forensics.pcap_metadata_summary.header_anomalies import (
+            count_line,
+        )
+        lines.append("")
+        lines.append("  ⚠️  " + count_line(s.header_anomalies, s.header_anomaly_status))
 
         return ToolResult(ok=True, result={"text": "\n".join(lines)})
 

@@ -15,6 +15,7 @@ A deterministic threat-hunting toolkit that operates entirely on the in-memory `
 | `tls` | TLS fingerprinting and certificate/SNI anomalies |
 | `lateral` | Lateral movement — management port abuse, port scans, ICS cross-zone traffic |
 | `exfil` | Data exfiltration indicators — asymmetric flows, DNS exfil |
+| `headers` | Every IPv4/TCP header anomaly and every Zeek weird.log row, uncapped, with per-source observability |
 
 ## Artifacts
 
@@ -54,6 +55,11 @@ run pcap_threat_hunter --hunt dns
 run pcap_threat_hunter --hunt exfil --min_ratio 20 --min_bytes_out 5242880
 ```
 
+### IPv4/TCP Header Anomalies
+```
+run pcap_threat_hunter --hunt headers
+```
+
 **JSON alternative.**
 ```
 run pcap_threat_hunter {"hunt": "beacons", "min_connections": 15, "max_jitter_pct": 10}
@@ -67,4 +73,5 @@ run pcap_threat_hunter {"hunt": "beacons", "min_connections": 15, "max_jitter_pc
 ## Notes
 
 - No LLM dependency — `model_tier: light`, `safe_for_auto_invoke: true`
+- `run_hunt(session, payload)` runs a hunt on a given session (the analyzer uses it with its `focus_ips`-filtered copy)
 - Every hunt is fully deterministic; `pcap_ai_analyzer` is the tool to reach for when you need narrative analysis or MITRE mapping on top of these results

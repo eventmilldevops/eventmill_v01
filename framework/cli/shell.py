@@ -45,6 +45,13 @@ from ..plugins.protocol import (
     ReferenceDataView,
     TimeoutClass,
 )
+from ..plugins.token_gate import (
+    ALLOW_LARGE_PROMPT_FLAG,
+    HEADLESS_TOKEN_LIMIT,
+    INPUT_TOKEN_LIMIT_KEY,
+    INTERACTIVE_TOKEN_CONFIRM_THRESHOLD,
+    TOKEN_LIMIT_EXCEEDED,
+)
 from ..reference_data.mitre_attack import get_mitre_db, get_mitre_relationships
 from ..cloud.resolver import (
     PILLAR_SLUGS,
@@ -331,6 +338,14 @@ class EventMillShell(cmd.Cmd):
     
     # Intro is set dynamically in preloop() to include startup stats
     intro = ""
+
+    # Set True by non-interactive drivers (the headless API): raises the
+    # LLM input-token limit to HEADLESS_TOKEN_LIMIT and never prompts.
+    headless: bool = False
+    # The ToolResult of the last 'run', for headless drivers to inspect
+    last_run_result: Any = None
+    # One-shot: the next do_run sends allow_large_prompt=True
+    _force_large_prompt: bool = False
     
     def __init__(
         self,
@@ -2031,6 +2046,12 @@ class EventMillShell(cmd.Cmd):
                 print(f"  ✓ OT/ICS protocols: {ot_summary}")
             if session.cleartext_creds:
                 print(f"  ⚠️  Cleartext credentials detected: {len(session.cleartext_creds)}")
+            from plugins.network_forensics.pcap_metadata_summary.header_anomalies import (
+                count_line,
+            )
+            print("  ⚠️  " + count_line(
+                session.header_anomalies, session.header_anomaly_status
+            ))
             print(f"  PCAP ready — use 'run pcap_metadata_summary {{\"mode\": \"summary\"}}' or any pcap tool.")
         except ImportError:
             print("  Note: pcap_metadata_summary plugin not available; manual 'run' with mode=load required.")
@@ -2252,6 +2273,12 @@ class EventMillShell(cmd.Cmd):
             print(f"  ✓ OT/ICS protocols: {ot_summary}")
         if session.cleartext_creds:
             print(f"  ⚠️  Cleartext credentials detected: {len(session.cleartext_creds)}")
+        from plugins.network_forensics.pcap_metadata_summary.header_anomalies import (
+            count_line,
+        )
+        print("  ⚠️  " + count_line(
+            session.header_anomalies, session.header_anomaly_status
+        ))
         print(f"  PCAP ready — use 'run pcap_metadata_summary {{\"mode\": \"summary\"}}' or any pcap tool.")
 
     # -------------------------------------------------------------------
@@ -2445,7 +2472,9 @@ class EventMillShell(cmd.Cmd):
         if not os.environ.get("K_SERVICE"):
             print("  ⚠  Zeek Cloud Build integration requires Cloud Run (GCP).")
             print("  For local use, install Zeek directly:")
-            print("    zeek -r file.pcap LogAscii::use_json=T local")
+            print("    zeek -r file.pcap LogAscii::use_json=T local \\")
+            print("      plugins/network_forensics/pcap_metadata_summary/zeek/eventmill-ipv4hdr/scripts")
+            print("  (the last argument adds ipv4_header.log for header anomaly checks)")
             return
 
         print(f"  Submitting Zeek job for: {pcap_uri}")
@@ -2706,6 +2735,14 @@ class EventMillShell(cmd.Cmd):
                 print(f"  ✓ OT/ICS protocols: {ot_summary}")
             if session.cleartext_creds:
                 print(f"  ⚠️  Cleartext credentials detected: {len(session.cleartext_creds)}")
+            from plugins.network_forensics.pcap_metadata_summary.header_anomalies import (
+                count_line,
+            )
+            print("  ⚠️  " + count_line(
+                session.header_anomalies, session.header_anomaly_status
+            ))
+            if session._zeek_weird:
+                print(f"  ✓ {len(session._zeek_weird):,} weird.log entries")
 
             # Register as artifact
             session_data = self.session_manager.get_current_session()
@@ -3479,6 +3516,11 @@ class EventMillShell(cmd.Cmd):
                 if parsed is None:
                     return
                 payload = parsed
+
+        if self._force_large_prompt:
+            self._force_large_prompt = False
+            payload[ALLOW_LARGE_PROMPT_FLAG] = True
+        self.last_run_result = None
         
         # Resolve artifact_id → file_path for plugins that need a file
         if "artifact_id" in payload:
@@ -3585,6 +3627,12 @@ class EventMillShell(cmd.Cmd):
                     "mitre_relationships": get_mitre_relationships(),
                 }
             ),
+            limits={
+                INPUT_TOKEN_LIMIT_KEY: (
+                    HEADLESS_TOKEN_LIMIT if self.headless
+                    else INTERACTIVE_TOKEN_CONFIRM_THRESHOLD
+                ),
+            },
         )
         
         # Track execution
@@ -3645,6 +3693,21 @@ class EventMillShell(cmd.Cmd):
             result = _result_holder[0]
             if result is None:
                 raise RuntimeError("Plugin returned None instead of ToolResult")
+            self.last_run_result = result
+
+            if result.ok and (result.result or {}).get("status") == TOKEN_LIMIT_EXCEEDED:
+                self.session_manager.complete_execution(
+                    execution=execution,
+                    status=ToolExecutionStatus.COMPLETED,
+                    summary=result.message or TOKEN_LIMIT_EXCEEDED,
+                )
+                log_user_activity("run_tool", {
+                    "tool_name": tool_name,
+                    "execution_id": execution.execution_id,
+                    "status": TOKEN_LIMIT_EXCEEDED,
+                })
+                self._handle_token_gate(arg, result)
+                return
             
             if result.ok:
                 # Register output_artifacts declared by the plugin — unless the
@@ -3732,6 +3795,30 @@ class EventMillShell(cmd.Cmd):
             
             print(f"  ✗ Error: {e}")
             logger.exception("Tool execution failed: %s", tool_name)
+
+    def _handle_token_gate(self, arg: str, result: Any) -> None:
+        """Ask before sending a prompt the plugin held back as too large.
+
+        Interactive with a TTY: prompt, and re-run with allow_large_prompt
+        on 'y'. No TTY or headless: print how to override, never prompt.
+        """
+        est = (result.result or {}).get("estimated_input_tokens", 0)
+        if self.headless or not sys.stdin.isatty():
+            print(f"  ⛔ {result.message}")
+            print(f"  Override: run {arg.strip()} --{ALLOW_LARGE_PROMPT_FLAG} true")
+            return
+        try:
+            answer = input(f"  Send ~{est:,} estimated input tokens? [y/N] ")
+        except EOFError:
+            answer = ""
+        if answer.strip().lower() not in ("y", "yes"):
+            print("  LLM call skipped.")
+            return
+        self._force_large_prompt = True
+        try:
+            self.do_run(arg)
+        finally:
+            self._force_large_prompt = False
 
     def _print_run_output(self, result: Any, artifacts_before: set[str]) -> None:
         """Show the full rendered output and the files a run produced.

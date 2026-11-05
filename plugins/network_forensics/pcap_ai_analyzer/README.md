@@ -9,7 +9,7 @@ Wraps every static PCAP tool in this pillar with LLM intelligence, across four f
 | Family | Modes | Purpose |
 |---|---|---|
 | General | `triage_summary`, `report` | SOC Tier 1/2 prioritization, C2 beacon hunting, executive summary, IOC extraction, shift handover |
-| Hunt | `hunt_talkers`, `hunt_beacons`, `hunt_dns`, `hunt_tls`, `hunt_lateral`, `hunt_exfil` | LLM narrative + MITRE ATT&CK mapping on top of `pcap_threat_hunter`'s deterministic hunts |
+| Hunt | `hunt_talkers`, `hunt_beacons`, `hunt_dns`, `hunt_tls`, `hunt_lateral`, `hunt_exfil`, `hunt_headers` | LLM narrative + MITRE ATT&CK mapping on top of `pcap_threat_hunter`'s deterministic hunts | LLM narrative + MITRE ATT&CK mapping on top of `pcap_threat_hunter`'s deterministic hunts |
 | OT/ICS | `ot_triage`, `ot_threat_hunt`, `ot_report` | Specialized ICS security analyst persona — MITRE ATT&CK for ICS, Purdue Model zone-violation detection, safety impact assessment, IEC 62443 compliance |
 | NetOps | `netops_triage`, `netops_health`, `netops_report` | Network performance/infrastructure health — TCP retransmissions, RST patterns, zero-window events, ICMP errors, IP fragmentation, TTL anomalies, DNS health, capacity indicators |
 
@@ -58,6 +58,22 @@ run pcap_ai_analyzer --mode netops_report --export_type pdf
 ```
 run pcap_ai_analyzer {"mode": "hunt_exfil", "hunt_payload": {"min_ratio": 20, "min_bytes_out": 5242880}}
 ```
+
+### Header Anomalies for Two Hosts
+```
+run pcap_ai_analyzer --mode hunt_headers --focus_ips 10.0.0.5,10.0.0.9
+```
+`focus_ips` filters every section, including header anomalies and weird.log. `triage_summary`/`report` also include the full header-anomaly section, and the header shows a one-line count.
+
+### Token Gate
+The prompt's estimated input tokens are checked before the LLM call:
+
+| Caller | Limit | Above the limit |
+|---|---|---|
+| Interactive shell | 100,000 | Asks `Send ~N estimated input tokens? [y/N]`; `y` re-runs with the gate skipped. No TTY: prints the override instead |
+| Headless API | 1,000,000 | No LLM call; returns `status: token_limit_exceeded` (not an error) with the static output |
+
+Override: `--allow_large_prompt true` (API: `"allow_large_prompt": true`). Limits live in `framework/plugins/token_gate.py`.
 
 ## Chains
 

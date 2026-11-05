@@ -8,6 +8,7 @@ that exceed Cloud Run's memory/timeout limits.
 
 from __future__ import annotations
 
+import base64
 import logging
 import os
 import time
@@ -25,6 +26,37 @@ _STATUS_FAILURE = "FAILURE"
 _STATUS_TIMEOUT = "TIMEOUT"
 _STATUS_CANCELLED = "CANCELLED"
 _ACTIVE_STATUSES = {_STATUS_WORKING, _STATUS_QUEUED}
+
+# EventMill's IPv4/TCP header Zeek package. Its script is shipped into the
+# Zeek build step base64-encoded (no '$' for Cloud Build to substitute) and
+# loaded on the zeek command line so every job writes ipv4_header.log.
+IPV4HDR_SCRIPT = (
+    Path(__file__).resolve().parents[3]
+    / "plugins" / "network_forensics" / "pcap_metadata_summary" / "zeek"
+    / "eventmill-ipv4hdr" / "scripts" / "main.zeek"
+)
+IPV4HDR_REMOTE_PATH = "/workspace/eventmill-ipv4hdr/main.zeek"
+
+
+def ipv4hdr_script_b64() -> str:
+    """The header package script, LF line endings, base64 encoded."""
+    data = IPV4HDR_SCRIPT.read_bytes().replace(b"\r\n", b"\n")
+    return base64.b64encode(data).decode("ascii")
+
+
+def zeek_run_command(script_b64: str) -> str:
+    """Shell command for the run-zeek step, header package included."""
+    return (
+        'mkdir -p /workspace/eventmill-ipv4hdr && '
+        f'echo "{script_b64}" | base64 -d > {IPV4HDR_REMOTE_PATH} && '
+        'cd /workspace/zeek-output && '
+        'zeek -r /workspace/pcap/capture.pcap '
+        'LogAscii::use_json=T '
+        'local '
+        f'{IPV4HDR_REMOTE_PATH} '
+        '"Site::local_nets += { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }" && '
+        'echo "Zeek complete: $(ls *.log 2>/dev/null | wc -l) log files"'
+    )
 
 
 class ZeekCloudBuildClient:
@@ -159,12 +191,7 @@ class ZeekCloudBuildClient:
                     entrypoint="bash",
                     args=[
                         "-c",
-                        'cd /workspace/zeek-output && '
-                        'zeek -r /workspace/pcap/capture.pcap '
-                        'LogAscii::use_json=T '
-                        'local '
-                        '"Site::local_nets += { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }" && '
-                        'echo "Zeek complete: $(ls *.log 2>/dev/null | wc -l) log files"',
+                        zeek_run_command(ipv4hdr_script_b64()),
                     ],
                     wait_for=["download-pcap"],
                 ),

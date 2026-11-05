@@ -4,7 +4,7 @@
   "pillar": "network_forensics",
   "display_name": "PCAP Threat Hunter",
   "description_short": "Threat hunting across loaded PCAP data with ICS awareness.",
-  "description_long": "Comprehensive threat hunting toolkit for parsed PCAP data. Includes top talker analysis, port classification with ICS/suspicious knowledge bases, C2 beaconing detection via inter-arrival time jitter analysis, DNS anomaly detection (DGA via Shannon entropy, tunneling indicators), TLS fingerprinting, lateral movement detection (management ports, port scans, ICS cross-zone), and data exfiltration indicators (asymmetric flows, DNS exfil). All tools operate on the in-memory PcapSession without LLM dependency.",
+  "description_long": "Comprehensive threat hunting toolkit for parsed PCAP data. Includes top talker analysis, port classification with ICS/suspicious knowledge bases, C2 beaconing detection via inter-arrival time jitter analysis, DNS anomaly detection (DGA via Shannon entropy, tunneling indicators), TLS fingerprinting, lateral movement detection (management ports, port scans, ICS cross-zone), data exfiltration indicators (asymmetric flows, DNS exfil), and IPv4/TCP header anomalies (IP options, source routing, malformed options, kernel-pointer-like option bytes, tiny/overlapping fragments, illegal TCP flag sets, LAND, cross-flow SYN-ACK option reuse) with the full Zeek weird.log. All tools operate on the in-memory PcapSession without LLM dependency.",
   "author": "Event Mill Contributors",
   "entry_point": "tool.py",
   "class_name": "PcapThreatHunter",
@@ -19,7 +19,8 @@
     "network_forensics:tls_analysis",
     "network_forensics:lateral_movement",
     "network_forensics:exfil_detection",
-    "network_forensics:ics_awareness"
+    "network_forensics:ics_awareness",
+    "network_forensics:header_anomalies"
   ],
   "input_schema": "schemas/input.schema.json",
   "output_schema": "schemas/output.schema.json",

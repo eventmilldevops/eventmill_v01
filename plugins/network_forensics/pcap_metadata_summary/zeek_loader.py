@@ -30,6 +30,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("eventmill.plugins.network_forensics.zeek_loader")
 
+# Written by the eventmill-ipv4hdr Zeek package (pcap_metadata_summary/zeek/eventmill-ipv4hdr)
+IPV4_HEADER_LOG = "ipv4_header.log"
+
 # Protocol name mapping: Zeek proto field → EventMill protocol names
 _PROTO_MAP = {
     "tcp": "TCP",
@@ -139,6 +142,19 @@ def parse_zeek_logs(log_dir: str | Path) -> "PcapSession":
     if weird_path.exists():
         _parse_weird_log(weird_path, session)
 
+    # --- IPv4/TCP header rows (eventmill-ipv4hdr Zeek package) ---
+    # A missing log means the Zeek job ran without the package: header
+    # anomalies are NOT observable for this source, which is not "none".
+    hdr_path = log_dir / IPV4_HEADER_LOG
+    if hdr_path.exists():
+        _parse_ipv4_header_log(hdr_path, session)
+    else:
+        session.header_anomaly_status[session.filename] = "not_observable"
+        logger.warning(
+            "%s missing in %s — IPv4/TCP header anomalies not observable",
+            IPV4_HEADER_LOG, log_dir,
+        )
+
     # --- STP/RSTP/MSTP BPDU log (zeek-stp plugin) ---
     stp_path = log_dir / "stp.log"
     if stp_path.exists():
@@ -224,7 +240,7 @@ def parse_zeek_logs(log_dir: str | Path) -> "PcapSession":
 
     _ALL_KNOWN_LOGS = {
         "conn.log", "dns.log", "ssl.log", "http.log", "notice.log", "weird.log",
-        "stp.log",
+        "stp.log", IPV4_HEADER_LOG,
         "kerberos.log", "smb_mapping.log", "smb_files.log", "dce_rpc.log",
         "syslog.log", "ldap.log", "ntlm.log", "ssh.log", "snmp.log",
     } | set(_OT_LOG_FILES)
@@ -241,8 +257,18 @@ def parse_zeek_logs(log_dir: str | Path) -> "PcapSession":
     )
 
     # --- Post-process: infer networks from collected evidence ---
-    from plugins.network_forensics.pcap_metadata_summary.tool import _infer_networks_from_evidence
-    _infer_networks_from_evidence(session)
+    # Pre-existing: tool.py has never defined this function (added as a call
+    # only in 44405e1), so every Zeek load raised ImportError here. Skip it
+    # until it exists rather than lose the whole parse.
+    try:
+        from plugins.network_forensics.pcap_metadata_summary.tool import (
+            _infer_networks_from_evidence,
+        )
+    except ImportError:
+        logger.warning("_infer_networks_from_evidence not available; "
+                       "network inference skipped")
+    else:
+        _infer_networks_from_evidence(session)
 
     return session
 
@@ -609,27 +635,73 @@ def _parse_notice_log(path: Path, session) -> None:
 
 
 def _parse_weird_log(path: Path, session) -> None:
-    """Parse weird.log — protocol anomalies.
-
-    Stored in a session attribute for the AI analyzer to reference.
-    """
+    """Parse weird.log — protocol anomalies, every row and every field."""
     weirdness: list[dict] = []
     for entry in _read_zeek_json(path):
         ts = _ts_to_epoch(entry.get("ts"))
         _update_time_range(session, ts)
 
         weirdness.append({
-            "name": entry.get("name", ""),
-            "src": entry.get("id.orig_h", ""),
-            "dst": entry.get("id.resp_h", ""),
-            "addl": entry.get("addl", ""),
             "ts": ts,
+            "uid": entry.get("uid", ""),
+            "src": entry.get("id.orig_h", ""),
+            "sport": entry.get("id.orig_p"),
+            "dst": entry.get("id.resp_h", ""),
+            "dport": entry.get("id.resp_p"),
+            "name": entry.get("name", ""),
+            "addl": entry.get("addl", ""),
+            "notice": entry.get("notice", False),
+            "peer": entry.get("peer", ""),
+            "source": entry.get("source", ""),
         })
 
-    # Store as an extra attribute — downstream tools can check for it
-    session._zeek_weird = weirdness  # type: ignore[attr-defined]
+    session._zeek_weird = weirdness
     if weirdness:
         logger.info("Parsed %d weird entries from Zeek", len(weirdness))
+
+
+def _parse_ipv4_header_log(path: Path, session) -> None:
+    """Run ipv4_header.log rows through the shared header anomaly engine.
+
+    "pkt" rows carry the frame bytes (hex) of packets the Zeek script
+    pre-selected; the "summary" row written at zeek_done proves the script
+    ran to completion. Without it the log is treated as partial.
+    """
+    from plugins.network_forensics.pcap_metadata_summary.header_anomalies import (
+        HeaderAnomalyEngine,
+    )
+
+    engine = HeaderAnomalyEngine()
+    saw_summary = False
+    packets_seen = 0
+    for entry in _read_zeek_json(path):
+        if entry.get("kind") == "summary":
+            saw_summary = True
+            packets_seen += int(entry.get("packets_seen") or 0)
+            continue
+        ts = _ts_to_epoch(entry.get("ts"))
+        hex_bytes = entry.get("pkt_hex") or ""
+        src, dst = entry.get("src", ""), entry.get("dst", "")
+        if ts is None or not hex_bytes or not src or not dst:
+            continue
+        try:
+            frame = bytes.fromhex(hex_bytes)
+        except ValueError:
+            logger.warning("Bad pkt_hex in %s at ts=%s", path.name, ts)
+            continue
+        _update_time_range(session, ts)
+        engine.inspect_frame(frame, ts, src, dst)
+
+    session.header_anomalies = engine.finalize()
+    session.header_packets_inspected = engine.packets_inspected
+    session.header_anomaly_status[session.filename] = (
+        "inspected" if saw_summary else "partial (no zeek_done summary row)"
+    )
+    logger.info(
+        "%s: %d pre-selected packets of %d seen, %d findings",
+        path.name, engine.packets_inspected, packets_seen,
+        len(session.header_anomalies),
+    )
 
 
 # ---------------------------------------------------------------------------

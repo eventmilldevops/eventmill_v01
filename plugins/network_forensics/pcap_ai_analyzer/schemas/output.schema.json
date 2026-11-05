@@ -3,6 +3,12 @@
   "type": "object",
   "properties": {
     "mode": { "type": "string" },
+    "status": {
+      "type": "string",
+      "description": "'token_limit_exceeded' when the LLM call was skipped by the token gate."
+    },
+    "estimated_input_tokens": { "type": "integer" },
+    "token_limit": { "type": "integer" },
     "condition_orange": { "type": "boolean" },
     "static_output": { "type": "string" },
     "ai_analysis": { "type": "string" },

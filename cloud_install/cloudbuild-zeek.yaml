@@ -42,14 +42,74 @@ steps:
       - '-c'
       - |
         echo "Running Zeek analysis..."
+
+        # EventMill IPv4/TCP header package (writes ipv4_header.log).
+        # Source: plugins/network_forensics/pcap_metadata_summary/zeek/
+        #         eventmill-ipv4hdr/scripts/main.zeek — base64 so Cloud Build
+        #         does not substitute the script's '$' field accessors.
+        #         tests/framework/test_zeek_ipv4hdr_install.py keeps this in sync.
+        mkdir -p /workspace/eventmill-ipv4hdr
+        base64 -d > /workspace/eventmill-ipv4hdr/main.zeek <<'EVENTMILL_IPV4HDR'
+        IyMhIEV2ZW50TWlsbCBJUHY0L1RDUCBoZWFkZXIgY2FwdHVyZS4KIyMhCiMjISBXcml0ZXMgdGhlIGxlYWRpbmcgZnJhbWUgYnl0
+        ZXMgb2YgZXZlcnkgSVB2NCBwYWNrZXQgd2hvc2UgaGVhZGVyIGNvdWxkCiMjISBjYXJyeSBhbiBhbm9tYWx5IHRvIGlwdjRfaGVh
+        ZGVyLmxvZzogSVAgb3B0aW9ucyAoSUhMID4gNSksIExBTkQsCiMjISBtYXJ0aWFuIHNvdXJjZXMsIG9kZCBUQ1AgZmxhZyBzZXRz
+        LCBTWU4gd2l0aCBkYXRhLCBhIHNob3J0IFRDUCBkYXRhCiMjISBvZmZzZXQgYW5kIFRDUCBwb3J0IDAuIEV2ZW50TWlsbCdzIFB5
+        dGhvbiBlbmdpbmUKIyMhIChoZWFkZXJfYW5vbWFsaWVzLnB5KSBhcHBsaWVzIHRoZSBhY3R1YWwgcnVsZXMgdG8gdGhlc2UgYnl0
+        ZXMsIHNvIHRoZQojIyEgWmVlayBwYXRoIGFuZCB0aGUgc2NhcHkvZHBrdCBwYXRocyBzaGFyZSBvbmUgcnVsZSBzZXQuCiMjIQoj
+        IyEgQSAic3VtbWFyeSIgcm93IGlzIHdyaXR0ZW4gYXQgemVla19kb25lLiBJdHMgcHJlc2VuY2UgcHJvdmVzIHRoZSBzY3JpcHQK
+        IyMhIHJhbiBvdmVyIHRoZSB3aG9sZSBjYXB0dXJlOyBhIG1pc3NpbmcgbG9nIG1lYW5zIGhlYWRlciBhbm9tYWxpZXMgd2VyZQoj
+        IyEgbm90IG9ic2VydmFibGUsIG5ldmVyIHRoYXQgbm9uZSBvY2N1cnJlZC4KIyMhCiMjISBOb3Qgb2JzZXJ2YWJsZSBoZXJlOiBu
+        b24tZmlyc3QgSVAgZnJhZ21lbnRzIGFuZCB0aGUgSVAgcmVzZXJ2ZWQgYml0IG9uCiMjISBwYWNrZXRzIHRoYXQgbWF0Y2ggbm9u
+        ZSBvZiB0aGUgY29uZGl0aW9ucyBiZWxvdy4KCm1vZHVsZSBFdmVudE1pbGxJUEhkcjsKCmV4cG9ydCB7CglyZWRlZiBlbnVtIExv
+        Zzo6SUQgKz0geyBMT0cgfTsKCgkjIyBMZWFkaW5nIGZyYW1lIGJ5dGVzIGtlcHQgcGVyIHNlbGVjdGVkIHBhY2tldC4gQ292ZXJz
+        IEwyLCBhIDYwLWJ5dGUKCSMjIElQIGhlYWRlciBhbmQgYSA2MC1ieXRlIFRDUCBoZWFkZXIuIEEgaGVhZGVyIHdpbmRvdywgbm90
+        IHNhbXBsaW5nLgoJY29uc3QgbWF4X2J5dGVzID0gNTEyICZyZWRlZjsKCgl0eXBlIEluZm86IHJlY29yZCB7CgkJdHM6IHRpbWUg
+        JmxvZzsKCQkjIyAicGt0IiBmb3IgYSBzZWxlY3RlZCBwYWNrZXQsICJzdW1tYXJ5IiBmb3IgdGhlIHplZWtfZG9uZSByb3cuCgkJ
+        a2luZDogc3RyaW5nICZsb2c7CgkJc3JjOiBhZGRyICZsb2cgJm9wdGlvbmFsOwoJCWRzdDogYWRkciAmbG9nICZvcHRpb25hbDsK
+        CQlwcm90bzogY291bnQgJmxvZyAmb3B0aW9uYWw7CgkJc3BvcnQ6IGNvdW50ICZsb2cgJm9wdGlvbmFsOwoJCWRwb3J0OiBjb3Vu
+        dCAmbG9nICZvcHRpb25hbDsKCQkjIyBJUCBoZWFkZXIgbGVuZ3RoIGluIGJ5dGVzLgoJCWlobDogY291bnQgJmxvZyAmb3B0aW9u
+        YWw7CgkJdGNwX2ZsYWdzOiBjb3VudCAmbG9nICZvcHRpb25hbDsKCQljYXBsZW46IGNvdW50ICZsb2cgJm9wdGlvbmFsOwoJCSMj
+        IEZyYW1lIGJ5dGVzIGZyb20gdGhlIGxpbmsgbGF5ZXIsIGhleCBlbmNvZGVkLgoJCXBrdF9oZXg6IHN0cmluZyAmbG9nICZvcHRp
+        b25hbDsKCQlwYWNrZXRzX3NlZW46IGNvdW50ICZsb2cgJm9wdGlvbmFsOwoJCXBhY2tldHNfbG9nZ2VkOiBjb3VudCAmbG9nICZv
+        cHRpb25hbDsKCX07Cn0KCmdsb2JhbCBwYWNrZXRzX3NlZW46IGNvdW50ID0gMDsKZ2xvYmFsIHBhY2tldHNfbG9nZ2VkOiBjb3Vu
+        dCA9IDA7Cgpjb25zdCBtYXJ0aWFuX25ldHM6IHNldFtzdWJuZXRdID0geyAwLjAuMC4wLzgsIDEyNy4wLjAuMC84LCAyMjQuMC4w
+        LjAvMyB9OwoKZXZlbnQgemVla19pbml0KCkKCXsKCUxvZzo6Y3JlYXRlX3N0cmVhbShFdmVudE1pbGxJUEhkcjo6TE9HLCBbJGNv
+        bHVtbnM9SW5mbywgJHBhdGg9ImlwdjRfaGVhZGVyIl0pOwoJfQoKZnVuY3Rpb24gc2VsZWN0ZWQocDogcmF3X3BrdF9oZHIpOiBi
+        b29sCgl7Cglsb2NhbCBpcCA9IHAkaXA7CgoJaWYgKCBpcCRobCA+IDIwIHx8IGlwJHNyYyA9PSBpcCRkc3QgfHwgaXAkc3JjIGlu
+        IG1hcnRpYW5fbmV0cyApCgkJcmV0dXJuIFQ7CgoJaWYgKCBwPyR0Y3AgKQoJCXsKCQkjIEZJTj0xIFNZTj0yIFJTVD00IFBTSD04
+        IEFDSz0xNiBVUkc9MzIKCQlsb2NhbCBmID0gcCR0Y3AkZmxhZ3MgJiA2MzsKCQlpZiAoIGYgPT0gMCApCgkJCXJldHVybiBUOwoJ
+        CWlmICggKGYgJiA0MSkgPT0gNDEgKSAgICMgRklOK1BTSCtVUkcgKFhNQVMpCgkJCXJldHVybiBUOwoJCWlmICggKGYgJiAzKSA9
+        PSAzIHx8IChmICYgNikgPT0gNiB8fCAoZiAmIDUpID09IDUgKQoJCQlyZXR1cm4gVDsKCQlpZiAoIChmICYgMTgpID09IDIgJiYg
+        cCR0Y3AkZGwgPiAwICkgICAjIFNZTiB3aXRob3V0IEFDSywgd2l0aCBkYXRhCgkJCXJldHVybiBUOwoJCWlmICggcCR0Y3AkaGwg
+        PCAyMCApCgkJCXJldHVybiBUOwoJCWlmICggcCR0Y3Akc3BvcnQgPT0gMC90Y3AgfHwgcCR0Y3AkZHBvcnQgPT0gMC90Y3AgKQoJ
+        CQlyZXR1cm4gVDsKCQl9CgoJcmV0dXJuIEY7Cgl9CgpldmVudCByYXdfcGFja2V0KHA6IHJhd19wa3RfaGRyKQoJewoJaWYgKCAh
+        IHA/JGlwICkKCQlyZXR1cm47CgoJKytwYWNrZXRzX3NlZW47CglpZiAoICEgc2VsZWN0ZWQocCkgKQoJCXJldHVybjsKCSsrcGFj
+        a2V0c19sb2dnZWQ7CgoJbG9jYWwgcGt0ID0gZ2V0X2N1cnJlbnRfcGFja2V0KCk7Cglsb2NhbCBkYXRhID0gcGt0JGRhdGE7Cglp
+        ZiAoIHxkYXRhfCA+IG1heF9ieXRlcyApCgkJZGF0YSA9IGRhdGFbMDptYXhfYnl0ZXNdOwoKCWxvY2FsIHJlYyA9IEluZm8oJHRz
+        PW5ldHdvcmtfdGltZSgpLCAka2luZD0icGt0IiwgJHNyYz1wJGlwJHNyYywKCSAgICAgICAgICAgICAgICAgJGRzdD1wJGlwJGRz
+        dCwgJHByb3RvPXAkaXAkcCwgJGlobD1wJGlwJGhsLAoJICAgICAgICAgICAgICAgICAkY2FwbGVuPXBrdCRjYXBsZW4sICRwa3Rf
+        aGV4PWJ5dGVzdHJpbmdfdG9faGV4c3RyKGRhdGEpKTsKCWlmICggcD8kdGNwICkKCQl7CgkJcmVjJHNwb3J0ID0gcG9ydF90b19j
+        b3VudChwJHRjcCRzcG9ydCk7CgkJcmVjJGRwb3J0ID0gcG9ydF90b19jb3VudChwJHRjcCRkcG9ydCk7CgkJcmVjJHRjcF9mbGFn
+        cyA9IHAkdGNwJGZsYWdzOwoJCX0KCWVsc2UgaWYgKCBwPyR1ZHAgKQoJCXsKCQlyZWMkc3BvcnQgPSBwb3J0X3RvX2NvdW50KHAk
+        dWRwJHNwb3J0KTsKCQlyZWMkZHBvcnQgPSBwb3J0X3RvX2NvdW50KHAkdWRwJGRwb3J0KTsKCQl9CgoJTG9nOjp3cml0ZShFdmVu
+        dE1pbGxJUEhkcjo6TE9HLCByZWMpOwoJfQoKZXZlbnQgemVla19kb25lKCkKCXsKCUxvZzo6d3JpdGUoRXZlbnRNaWxsSVBIZHI6
+        OkxPRywgSW5mbygkdHM9bmV0d29ya190aW1lKCksICRraW5kPSJzdW1tYXJ5IiwKCSAgICAgICAgICAgJHBhY2tldHNfc2Vlbj1w
+        YWNrZXRzX3NlZW4sICRwYWNrZXRzX2xvZ2dlZD1wYWNrZXRzX2xvZ2dlZCkpOwoJfQo=
+        EVENTMILL_IPV4HDR
+
         cd /workspace/zeek-output
 
-        # Run Zeek with local policy scripts
+        # Run Zeek with local policy scripts plus the header package
         # LogAscii::use_json=T outputs JSON instead of TSV
         zeek -r /workspace/pcap/capture.pcap \
           LogAscii::use_json=T \
           local \
+          /workspace/eventmill-ipv4hdr/main.zeek \
           "Site::local_nets += { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }"
+
+        if [ ! -f ipv4_header.log ]; then
+          echo "WARNING: ipv4_header.log missing — header anomalies NOT observable"
+        fi
 
         echo ""
         echo "Zeek analysis complete. Output files:"

@@ -27,6 +27,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, field_validator
 
+from ..plugins.token_gate import ALLOW_LARGE_PROMPT_FLAG, TOKEN_LIMIT_EXCEEDED
 from .shell import EventMillShell
 
 logger = logging.getLogger("eventmill.api")
@@ -44,6 +45,8 @@ class AnalyzeRequest(BaseModel):
     sensor_id: str
     tool: str = "pcap_ai_analyzer"
     mode: str = "triage_summary"
+    # Skip the headless input-token gate (HEADLESS_TOKEN_LIMIT)
+    allow_large_prompt: bool = False
 
     @field_validator("sensor_id")
     @classmethod
@@ -90,6 +93,7 @@ def analyze(request: AnalyzeRequest) -> AnalyzeResponse:
     """
     log_buffer = io.StringIO()
     shell = EventMillShell()
+    shell.headless = True
 
     with redirect_stdout(log_buffer):
         shell.do_new(f"pcap_pipeline:{request.sensor_id}")
@@ -122,8 +126,25 @@ def analyze(request: AnalyzeRequest) -> AnalyzeResponse:
             a.artifact_id for a in shell.session_manager.list_artifacts()
         }
 
+        run_args = f"{request.tool} --mode {request.mode}"
+        if request.allow_large_prompt:
+            run_args += f" --{ALLOW_LARGE_PROMPT_FLAG} true"
         with redirect_stdout(log_buffer):
-            shell.do_run(f"{request.tool} --mode {request.mode}")
+            shell.do_run(run_args)
+
+        last = shell.last_run_result
+        if last is not None and last.ok and (
+            (last.result or {}).get("status") == TOKEN_LIMIT_EXCEEDED
+        ):
+            logger.warning(
+                "Token gate held the LLM call for session %s: %s",
+                session.session_id, last.message,
+            )
+            return AnalyzeResponse(
+                session_id=session.session_id,
+                status=TOKEN_LIMIT_EXCEEDED,
+                message=last.message,
+            )
 
         new_artifacts = [
             a
