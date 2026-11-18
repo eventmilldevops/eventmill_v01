@@ -71,10 +71,10 @@ if [ "${PROJECT_ID}" = "your-project-id" ]; then
 fi
 
 # Get the Cloud SQL private IP
-SQL_PRIVATE_IP=$(gcloud sql instances describe "${SQL_INSTANCE_NAME}" \
+SQL_PRIVATE_IP=$(gcloud sql instances list \
     --project="${PROJECT_ID}" \
+    --filter="name=${SQL_INSTANCE_NAME} AND ipAddresses.type=PRIVATE" \
     --flatten="ipAddresses[]" \
-    --filter="ipAddresses.type=PRIVATE" \
     --format="value(ipAddresses.ipAddress)" 2>/dev/null)
 
 if [ -z "${SQL_PRIVATE_IP}" ]; then
