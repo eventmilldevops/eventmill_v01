@@ -1,0 +1,42 @@
+# Wiki.js 3 + PostgreSQL 17, for trying the image without any GCP networking.
+# Runs anywhere Docker runs, including Cloud Shell.
+#
+#   export WIKIJS_LOCAL_DB_PASS="<any throwaway value>"
+#   export WIKIJS_LOCAL_ADMIN_EMAIL="<any email>"
+#   export WIKIJS_LOCAL_ADMIN_PASS="<8+ chars, throwaway>"
+#   docker compose -f cloud_install/docker-compose.wikijs-local.yml up -d
+#   open http://localhost:3000   (Cloud Shell: Web Preview on port 3000)
+#   docker compose -f cloud_install/docker-compose.wikijs-local.yml down -v
+#
+# Credentials come from the environment and are never stored in this file.
+
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: wikijs
+      POSTGRES_USER: wikijs
+      POSTGRES_PASSWORD: ${WIKIJS_LOCAL_DB_PASS:?set WIKIJS_LOCAL_DB_PASS}
+    volumes:
+      - wikijs-db:/var/lib/postgresql/data
+
+  wiki:
+    build:
+      context: ..
+      dockerfile: cloud_install/Dockerfile.wikijs
+    depends_on:
+      - db
+    environment:
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_NAME: wikijs
+      DB_USER: wikijs
+      DB_PASS: ${WIKIJS_LOCAL_DB_PASS:?set WIKIJS_LOCAL_DB_PASS}
+      DB_SSL: "false"
+      ADMIN_EMAIL: ${WIKIJS_LOCAL_ADMIN_EMAIL:?set WIKIJS_LOCAL_ADMIN_EMAIL}
+      ADMIN_PASS: ${WIKIJS_LOCAL_ADMIN_PASS:?set WIKIJS_LOCAL_ADMIN_PASS}
+    ports:
+      - "3000:3000"
+
+volumes:
+  wikijs-db:

@@ -1,18 +1,27 @@
 #!/bin/bash
 # =============================================================================
-# Wiki.js — GCP Infrastructure Provisioning
+# Wiki.js 3 — GCP Infrastructure Provisioning
 # =============================================================================
 #
-# Provisions Cloud SQL (PostgreSQL), service account, secrets, and IAM
-# for running Wiki.js on Cloud Run alongside Event Mill.
+# Provisions Cloud SQL (PostgreSQL 17, private IP only), private services
+# access on the VPC, service account, secrets, and IAM for running Wiki.js 3
+# on Cloud Run alongside Event Mill.
+#
+# Wiki.js 3 supports PostgreSQL only. Organisations that enforce
+# constraints/sql.restrictPublicIp cannot give Cloud SQL a public IP, so the
+# instance is created with --no-assign-ip on a peered VPC and Cloud Run reaches
+# it through Direct VPC egress (see deploy-wikijs.sh).
 #
 # Prerequisites:
 #   - gcloud CLI installed and authenticated
 #   - GOOGLE_CLOUD_PROJECT set
 #   - provision-gcp-project.sh already run (Artifact Registry exists)
+#   - Permission to create the VPC peering for private services access
+#     (roles/compute.networkAdmin; ask the platform team if this fails)
 #
 # Usage:
 #   export GOOGLE_CLOUD_PROJECT="your-project-id"
+#   export CLOUD_RUN_REGION="your-region"
 #   bash cloud_install/provision-wikijs.sh
 #
 # After provisioning:
@@ -34,6 +43,10 @@ SQL_TIER="${WIKIJS_SQL_TIER:-db-f1-micro}"
 SQL_DB_NAME="wikijs"
 SQL_USER="wikijs"
 
+# VPC used for private services access (Cloud SQL private IP)
+VPC_NETWORK="${WIKIJS_VPC_NETWORK:-default}"
+PSA_RANGE_NAME="${WIKIJS_PSA_RANGE:-google-managed-services-${VPC_NETWORK}}"
+
 # Service account
 SA_NAME="wikijs-runner"
 SA_DISPLAY_NAME="Wiki.js Cloud Run Service Account"
@@ -41,13 +54,16 @@ SA_DISPLAY_NAME="Wiki.js Cloud Run Service Account"
 # Secrets
 SECRET_DB_USERNAME="wikijs-db-user"
 SECRET_DB_PASSWORD="wikijs-db-password"
+SECRET_ADMIN_EMAIL="wikijs-admin-email"
+SECRET_ADMIN_PASSWORD="wikijs-admin-password"
 
-echo "⚙ Wiki.js — GCP Infrastructure Provisioning"
+echo "⚙ Wiki.js 3 — GCP Infrastructure Provisioning"
 echo "=============================================="
 echo ""
 echo "Project:        ${PROJECT_ID}"
 echo "Region:         ${REGION}"
-echo "SQL Instance:   ${SQL_INSTANCE_NAME} (${SQL_TIER})"
+echo "VPC network:    ${VPC_NETWORK}"
+echo "SQL Instance:   ${SQL_INSTANCE_NAME} (${SQL_TIER}, PostgreSQL 17, private IP)"
 echo "Database:       ${SQL_DB_NAME}"
 echo "SA:             ${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 echo ""
@@ -81,6 +97,12 @@ echo "   ✓ Artifact Registry API"
 gcloud services enable cloudbuild.googleapis.com --project="${PROJECT_ID}" --quiet
 echo "   ✓ Cloud Build API"
 
+gcloud services enable compute.googleapis.com --project="${PROJECT_ID}" --quiet
+echo "   ✓ Compute Engine API"
+
+gcloud services enable servicenetworking.googleapis.com --project="${PROJECT_ID}" --quiet
+echo "   ✓ Service Networking API"
+
 echo ""
 
 # =============================================================================
@@ -105,6 +127,56 @@ fi
 echo ""
 
 # =============================================================================
+# Section 2b: Private services access (VPC peering for Cloud SQL private IP)
+# =============================================================================
+
+echo "🌐 Section 2b: Checking private services access on '${VPC_NETWORK}'..."
+echo ""
+
+PEERINGS=$(gcloud services vpc-peerings list \
+    --network="${VPC_NETWORK}" \
+    --project="${PROJECT_ID}" \
+    --format="value(peering)" 2>&1) || {
+    echo "   ERROR: could not list VPC peerings on '${VPC_NETWORK}':"
+    echo "${PEERINGS}" | sed 's/^/     /'
+    exit 1
+}
+
+if echo "${PEERINGS}" | grep -q "servicenetworking-googleapis-com"; then
+    echo "   ✓ Private services access already configured on ${VPC_NETWORK}"
+else
+    if gcloud compute addresses describe "${PSA_RANGE_NAME}" --global --project="${PROJECT_ID}" > /dev/null 2>&1; then
+        echo "   ✓ Reserved range already exists: ${PSA_RANGE_NAME}"
+    else
+        OUT=$(gcloud compute addresses create "${PSA_RANGE_NAME}" \
+            --global \
+            --purpose=VPC_PEERING \
+            --prefix-length=16 \
+            --network="${VPC_NETWORK}" \
+            --project="${PROJECT_ID}" 2>&1) || {
+            echo "   ERROR: could not reserve the peering range:"
+            echo "${OUT}" | sed 's/^/     /'
+            echo "   Ask the platform team to enable private services access on '${VPC_NETWORK}'."
+            exit 1
+        }
+        echo "   ✓ Reserved range: ${PSA_RANGE_NAME}"
+    fi
+
+    OUT=$(gcloud services vpc-peerings connect \
+        --service=servicenetworking.googleapis.com \
+        --ranges="${PSA_RANGE_NAME}" \
+        --network="${VPC_NETWORK}" \
+        --project="${PROJECT_ID}" 2>&1) || {
+        echo "   ERROR: could not create the VPC peering:"
+        echo "${OUT}" | sed 's/^/     /'
+        echo "   Ask the platform team to enable private services access on '${VPC_NETWORK}'."
+        exit 1
+    }
+    echo "   ✓ Created private services access on ${VPC_NETWORK}"
+fi
+echo ""
+
+# =============================================================================
 # Section 3: Cloud SQL PostgreSQL Instance
 # =============================================================================
 
@@ -118,21 +190,35 @@ else
     gcloud sql instances create "${SQL_INSTANCE_NAME}" \
         --project="${PROJECT_ID}" \
         --region="${REGION}" \
-        --database-version=POSTGRES_15 \
+        --database-version=POSTGRES_17 \
+        --edition=enterprise \
         --tier="${SQL_TIER}" \
         --storage-size=10GB \
         --storage-auto-increase \
         --availability-type=zonal \
         --backup-start-time=03:00 \
+        --network="projects/${PROJECT_ID}/global/networks/${VPC_NETWORK}" \
+        --no-assign-ip \
         --quiet
     echo "   ✓ Created Cloud SQL instance: ${SQL_INSTANCE_NAME}"
 fi
 
-# Get the connection name (project:region:instance)
+# Get the connection name (project:region:instance) and private IP
 SQL_CONNECTION_NAME=$(gcloud sql instances describe "${SQL_INSTANCE_NAME}" \
     --project="${PROJECT_ID}" \
     --format="value(connectionName)")
+SQL_PRIVATE_IP=$(gcloud sql instances describe "${SQL_INSTANCE_NAME}" \
+    --project="${PROJECT_ID}" \
+    --flatten="ipAddresses[]" \
+    --filter="ipAddresses.type=PRIVATE" \
+    --format="value(ipAddresses.ipAddress)")
+if [ -z "${SQL_PRIVATE_IP}" ]; then
+    echo "   ERROR: instance '${SQL_INSTANCE_NAME}' has no private IP."
+    echo "   It was probably created with a public IP; delete it and re-run."
+    exit 1
+fi
 echo "   Connection name: ${SQL_CONNECTION_NAME}"
+echo "   Private IP:      ${SQL_PRIVATE_IP}"
 echo ""
 
 # =============================================================================
@@ -228,6 +314,44 @@ echo -n "${DB_PASSWORD}" | gcloud secrets versions add "${SECRET_DB_PASSWORD}" \
     --data-file=- \
     --quiet
 echo "   ✓ Stored DB password in ${SECRET_DB_PASSWORD}"
+
+# Initial Wiki.js administrator (ADMIN_EMAIL / ADMIN_PASS). Wiki.js 3 creates
+# the account at first start, so there is no public setup wizard to race.
+# They have no effect once the root administrator account exists.
+read -r -p "   Enter Wiki.js admin email: " ADMIN_EMAIL
+if [ -z "${ADMIN_EMAIL}" ]; then
+    echo "   ERROR: Admin email cannot be empty."
+    exit 1
+fi
+read -r -s -p "   Enter Wiki.js admin password (min 8 chars): " ADMIN_PASSWORD
+echo ""
+if [ "${#ADMIN_PASSWORD}" -lt 8 ]; then
+    echo "   ERROR: Admin password must be at least 8 characters."
+    exit 1
+fi
+read -r -s -p "   Confirm Wiki.js admin password: " ADMIN_PASSWORD_CONFIRM
+echo ""
+if [ "${ADMIN_PASSWORD}" != "${ADMIN_PASSWORD_CONFIRM}" ]; then
+    echo "   ERROR: Passwords do not match."
+    exit 1
+fi
+
+for PAIR in "${SECRET_ADMIN_EMAIL}|${ADMIN_EMAIL}" "${SECRET_ADMIN_PASSWORD}|${ADMIN_PASSWORD}"; do
+    SECRET_NAME="${PAIR%%|*}"
+    SECRET_VALUE="${PAIR#*|}"
+    if ! gcloud secrets describe "${SECRET_NAME}" --project="${PROJECT_ID}" > /dev/null 2>&1; then
+        gcloud secrets create "${SECRET_NAME}" \
+            --project="${PROJECT_ID}" \
+            --replication-policy=automatic \
+            --quiet
+        echo "   ✓ Created secret: ${SECRET_NAME}"
+    fi
+    echo -n "${SECRET_VALUE}" | gcloud secrets versions add "${SECRET_NAME}" \
+        --project="${PROJECT_ID}" \
+        --data-file=- \
+        --quiet
+    echo "   ✓ Stored value in ${SECRET_NAME}"
+done
 echo ""
 
 # =============================================================================
@@ -266,6 +390,20 @@ gcloud secrets add-iam-policy-binding "${SECRET_DB_PASSWORD}" \
     --quiet > /dev/null 2>&1
 echo "   ✓ Secret accessor for ${SECRET_DB_PASSWORD}"
 
+# Grant SA access to the admin bootstrap secrets
+for SECRET_NAME in "${SECRET_ADMIN_EMAIL}" "${SECRET_ADMIN_PASSWORD}"; do
+    OUT=$(gcloud secrets add-iam-policy-binding "${SECRET_NAME}" \
+        --project="${PROJECT_ID}" \
+        --member="serviceAccount:${SA_EMAIL}" \
+        --role="roles/secretmanager.secretAccessor" \
+        --quiet 2>&1) || {
+        echo "   ERROR: could not grant access to ${SECRET_NAME}:"
+        echo "${OUT}" | sed 's/^/     /'
+        exit 1
+    }
+    echo "   ✓ Secret accessor for ${SECRET_NAME}"
+done
+
 # Grant Logs Writer
 gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
     --member="serviceAccount:${SA_EMAIL}" \
@@ -298,10 +436,14 @@ echo "✓ Wiki.js infrastructure provisioned!"
 echo ""
 echo "Cloud SQL instance:  ${SQL_INSTANCE_NAME}"
 echo "Connection name:     ${SQL_CONNECTION_NAME}"
+echo "Private IP:          ${SQL_PRIVATE_IP}"
+echo "VPC network:         ${VPC_NETWORK}"
 echo "Database:            ${SQL_DB_NAME}"
 echo "User:                ${SQL_USER}"
 echo "Username secret:     ${SECRET_DB_USERNAME}"
 echo "Password secret:     ${SECRET_DB_PASSWORD}"
+echo "Admin email secret:  ${SECRET_ADMIN_EMAIL}"
+echo "Admin pass secret:   ${SECRET_ADMIN_PASSWORD}"
 echo "Service account:     ${SA_EMAIL}"
 echo ""
 echo "Next steps:"
