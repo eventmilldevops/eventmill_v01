@@ -266,8 +266,8 @@ fi
 # script. A versioned deploy (cloud_install/version/) also adds, in Step 3,
 # every bucket labelled with its version.
 #
-# provision-gcp-project.sh creates only the first three pillars plus common,
-# so for an UNversioned deploy a missing newer pillar bucket is a warning, not
+# Projects provisioned before 2026-12-29 have only the first three pillars plus
+# common, so for an UNversioned deploy a missing newer pillar bucket is a warning, not
 # a failure: the runtime lists it as empty, and only saves to that pillar
 # fail. A versioned deploy was provisioned with every pillar, so any missing
 # bucket fails it.
@@ -673,6 +673,7 @@ if [ -n "${EVENTMILL_VERSION:-}" ]; then
         echo "   ⚠ Could not list buckets labelled eventmill_version=${EVENTMILL_VERSION}"
     fi
 fi
+BUCKETS_MISSING=0
 for b in "${STORAGE_BUCKETS[@]}"; do
     bucket="gs://${b}"
     if err=$(gcloud storage buckets describe "${bucket}" \
@@ -680,7 +681,8 @@ for b in "${STORAGE_BUCKETS[@]}"; do
         echo "   ✓ Bucket ${bucket}"
     elif [ -z "${EVENTMILL_VERSION:-}" ] && ! bucket_is_core "${b}"; then
         echo "   ⚠ Bucket ${bucket} not provisioned: that pillar lists nothing and"
-        echo "     saving to it fails. Create it, or use cloud_install/version/."
+        echo "     saving to it fails."
+        BUCKETS_MISSING=1
     else
         explain_error "Bucket ${bucket}" "${err}"
         if [ -n "${EVENTMILL_VERSION:-}" ]; then
@@ -691,6 +693,12 @@ for b in "${STORAGE_BUCKETS[@]}"; do
         FAILED=1
     fi
 done
+if [ "${BUCKETS_MISSING}" = "1" ]; then
+    echo "     This does not stop the deploy. To create what is missing, a project admin"
+    echo "     can re-run: bash cloud_install/provision-gcp-project.sh"
+    echo "     Existing buckets and files stay, but their auto-delete rule goes back to"
+    echo "     90 days (365 for common). No redeploy is needed afterwards."
+fi
 
 if [ "${FAILED}" -ne 0 ]; then
     echo ""

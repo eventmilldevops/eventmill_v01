@@ -107,11 +107,14 @@ export GEMINI_PRO_API_KEY="your-pro-key"
 export ANTHROPIC_API_KEY="your-anthropic-key"
 export OPENAI_API_KEY="your-openai-key"
 export EVENTMILL_LLM_PROVIDERS="gcp_gemini anthropic openai"
-export TTYD_USERNAME="admin"
-export TTYD_PASSWORD="changeme"
+export TTYD_USERNAME="analyst"
+export TTYD_PASSWORD="$(openssl rand -base64 18)"; echo "${TTYD_PASSWORD}"   # note it down
 cd ~/eventmill_v01
 bash cloud_install/deploy-cloudrun.sh
 ```
+
+This script does not read Secret Manager or `deploy.env` by itself. It stops before
+building if no model key is set, or if the password is empty or `changeme`.
 
 The example enables all three providers. Omit key exports for providers you do
 not use; at least one provider needs a real key. For production, use the hidden
@@ -151,7 +154,7 @@ wiring a **trigger**, set both in the trigger's substitution config.
 | `provision-secrets.sh` | Interactive — sets real values for Secret Manager entries |
 | `setup-deploy-server.sh` | One-time bootstrap for the Linux deploy server |
 | `Dockerfile.cloudrun` | Multi-stage container image with ttyd + eventmill |
-| `deploy-cloudrun.sh` | Basic Cloud Run deploy (env var secrets) |
+| `deploy-cloudrun.sh` | Quick test deploy, keys in plain environment variables. Not the normal installer |
 | `deploy-cloudrun-secrets.sh` | Production deploy with GCP Secret Manager |
 | `cloudbuild.yaml` | Cloud Build CI/CD pipeline |
 | `docker-compose.cloudrun.yml` | Local testing of the Cloud Run image |
@@ -224,10 +227,19 @@ Event Mill uses **per-pillar GCS buckets** for data isolation plus a shared
 {EVENTMILL_BUCKET_PREFIX}-log-analysis         ← log analysis artifacts
 {EVENTMILL_BUCKET_PREFIX}-network-forensics    ← network forensics artifacts
 {EVENTMILL_BUCKET_PREFIX}-threat-modeling       ← threat modeling artifacts
+{EVENTMILL_BUCKET_PREFIX}-cloud-investigation  ← cloud investigation artifacts
+{EVENTMILL_BUCKET_PREFIX}-risk-assessment      ← risk assessment artifacts
+{EVENTMILL_BUCKET_PREFIX}-incident-response    ← incident response artifacts
 {EVENTMILL_BUCKET_PREFIX}-common               ← shared reference data
 ```
 
 Default prefix: `{your-project-id}-eventmill` (auto-derived from `GOOGLE_CLOUD_PROJECT`). Set `EVENTMILL_BUCKET_PREFIX` to override.
+
+`provision-gcp-project.sh` creates one bucket for every pillar in
+`framework/cloud/resolver.py`. A project set up before 2026-12-29 may lack the last
+three: re-run the script to add them. Existing buckets and files stay, but the script sets
+every auto-delete rule back to its default: 90 days, and 365 for `common`. If you keep
+files longer, set your own rule again straight afterwards.
 
 ### Workspace Folders
 

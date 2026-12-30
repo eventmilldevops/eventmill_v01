@@ -1,5 +1,5 @@
 #!/bin/bash
-# Event Mill v0.1.0 - Deploy Server Bootstrap
+# Event Mill - Deploy Server Bootstrap
 # Run once on the dedicated Linux deploy server to set up prerequisites.
 #
 # What this does:
@@ -17,7 +17,7 @@ REPO_URL="https://github.com/eventmilldevops/eventmill_v01.git"
 INSTALL_DIR="${EVENTMILL_INSTALL_DIR:-${HOME}/eventmill_v01}"
 CONFIG_DIR="${HOME}/.eventmill"
 
-echo "⚙ Event Mill v0.1.0 — Deploy Server Setup"
+echo "⚙ Event Mill — Deploy Server Setup"
 echo "============================================"
 echo "Repo:       ${REPO_URL}"
 echo "Install to: ${INSTALL_DIR}"
@@ -128,9 +128,10 @@ export EVENTMILL_SECRET_TTYD_CRED="eventmill-ttyd-cred"
 # A key can be verified before adoption with 'providers probe <id>'.
 export EVENTMILL_LLM_PROVIDERS="gcp_gemini anthropic openai openai_cyber anthropic_cyber"
 
-# ttyd web terminal credentials (used by deploy-cloudrun.sh quick deploy only)
+# ttyd web terminal credentials (used by deploy-cloudrun.sh quick deploy only,
+# which refuses to run without a password)
 export TTYD_USERNAME="analyst"
-export TTYD_PASSWORD="changeme"
+export TTYD_PASSWORD=""
 
 # Log level for the deployed service
 export EVENTMILL_LOG_LEVEL="INFO"
