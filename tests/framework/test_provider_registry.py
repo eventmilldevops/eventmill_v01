@@ -30,25 +30,25 @@ from framework.llm.providers import (
 
 ALL_PROVIDERS = ("gcp_gemini", "anthropic", "openai")
 
-# One vendor under several provider ids. This reaches a different model on a
+# One vendor under several provider ids. This reaches the same models on a
 # different key from "openai", so it binds and is attributed independently,
 # but it is the same lab — which is why vendor is a separate field from
 # provider_id and why nothing may infer one from the other.
-DAYBREAK_PROVIDERS = ("openai_daybreak_blue",)
+OPENAI_CYBER_PROVIDERS = ("openai_cyber",)
 
 # The same Anthropic models on a second workspace key. Same lab as "anthropic",
 # so it is counted as a provider and not as an independent vendor.
 CYBER_PROVIDERS = ("anthropic_cyber",)
 
-EVERY_PROVIDER = ALL_PROVIDERS + DAYBREAK_PROVIDERS + CYBER_PROVIDERS
+EVERY_PROVIDER = ALL_PROVIDERS + OPENAI_CYBER_PROVIDERS + CYBER_PROVIDERS
 
 # What each provider's manifest is expected to declare. Wired to the models the
 # operator chose, so a silent manifest edit fails here rather than at a vendor.
 EXPECTED_TIERS = {
-    "gcp_gemini": {"light": "gemini-3.8-flash", "heavy": "gemini-3.1-pro-preview"},
-    "anthropic": {"light": "claude-sonnet-5-5", "heavy": "claude-opus-5-5"},
-    "openai": {"light": "gpt-5.6-terra", "heavy": "gpt-5.6-sol"},
-    "anthropic_cyber": {"light": "claude-sonnet-5-5", "heavy": "claude-opus-5-5"},
+    "gcp_gemini": {"light": "gemini-helium", "heavy": "gemini-4-carbon"},
+    "anthropic": {"light": "claude-sonnet-5-6", "heavy": "claude-opus-5-6"},
+    "openai": {"light": "gpt-6.2-sol", "heavy": "gpt-6.3-astra"},
+    "anthropic_cyber": {"light": "claude-sonnet-5-6", "heavy": "claude-opus-5-6"},
 }
 
 EXPECTED_KEY_ENV = {
@@ -71,7 +71,7 @@ def clean_llm_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "EVENTMILL_MODEL_LIGHT", "EVENTMILL_MODEL_HEAVY",
         "EVENTMILL_MAX_OUTPUT_LIGHT", "EVENTMILL_MAX_OUTPUT_HEAVY",
         "GEMINI_API_KEY", "GEMINI_FLASH_API_KEY", "GEMINI_PRO_API_KEY",
-        "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENAI_DAYBREAK_API_KEY",
+        "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENAI_CYBER_API_KEY",
         "ANTHROPIC_CYBER_API_KEY",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -169,9 +169,9 @@ class TestModelOverridesAreProviderQualified:
     ) -> None:
         monkeypatch.setenv("EVENTMILL_MODEL_ANTHROPIC_HEAVY", "claude-fable-5-1")
         assert load_tier_specs("anthropic")["heavy"].model_id == "claude-fable-5-1"
-        assert load_tier_specs("openai")["heavy"].model_id == "gpt-5.6-sol"
+        assert load_tier_specs("openai")["heavy"].model_id == "gpt-6.3-astra"
         assert load_tier_specs("gcp_gemini")["heavy"].model_id == (
-            "gemini-3.1-pro-preview"
+            "gemini-4-carbon"
         )
 
     def test_output_cap_override_is_qualified_the_same_way(
@@ -389,8 +389,8 @@ class TestClientConstruction:
         assert set(clients) == {"light", "heavy"}
         assert failures == []
         assert all(not c.connected for c in clients.values())
-        assert clients["heavy"].model_id == "claude-opus-5-5"
-        assert clients["light"].model_id == "claude-sonnet-5-5"
+        assert clients["heavy"].model_id == "claude-opus-5-6"
+        assert clients["light"].model_id == "claude-sonnet-5-6"
 
     def test_no_keys_at_all_yields_no_clients_and_no_exception(self) -> None:
         clients, failures = factory.build_clients("openai", connect=False)
@@ -408,7 +408,7 @@ class TestProbeResultReporting:
 
     def _result(self, **kw: object) -> LLMProbeResult:
         base = dict(
-            provider_id="openai", model_id="gpt-5.6-sol", tier="heavy",
+            provider_id="openai", model_id="gpt-6.3-astra", tier="heavy",
             auth_ok=True, ping_ok=True,
         )
         base.update(kw)
@@ -441,7 +441,7 @@ class TestProbeResultReporting:
     def test_an_unconnected_client_probes_without_raising(self) -> None:
         from framework.llm.clients.anthropic import AnthropicClient
 
-        result = AnthropicClient(model_id="claude-opus-5-5", tier="heavy").probe()
+        result = AnthropicClient(model_id="claude-opus-5-6", tier="heavy").probe()
         assert not result.ok
         assert not result.auth_ok
         assert result.error_kind == "access"
@@ -717,5 +717,5 @@ class TestOnlyConfiguredProvidersAreBound:
             assert provider_id in out
         # And it says which models each would use, so a wrong tier is visible
         # before anything is bound.
-        assert "claude-opus-5-5" in out
-        assert "gpt-5.6-sol" in out
+        assert "claude-opus-5-6" in out
+        assert "gpt-6.3-astra" in out

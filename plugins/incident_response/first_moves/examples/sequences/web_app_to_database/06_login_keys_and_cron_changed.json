@@ -1,0 +1,38 @@
+{
+  "event_type": "DetectionSummaryEvent",
+  "product": "CrowdStrike Falcon",
+  "DetectName": "Suspicious change to SSH authorized keys and scheduled jobs",
+  "SeverityName": "High",
+  "Timestamp": "2026-12-01T14:24:33Z",
+  "ComputerName": "etl-01",
+  "UserName": "tomcat",
+  "Tactic": "Persistence",
+  "Technique": "SSH Authorized Keys",
+  "Events": [
+    {
+      "Timestamp": "2026-12-01T14:22:40Z",
+      "event_simpleName": "ProcessRollup2",
+      "ComputerName": "etl-01",
+      "UserName": "tomcat",
+      "ParentBaseFileName": "java",
+      "CommandLine": "sudo -n -l"
+    },
+    {
+      "Timestamp": "2026-12-01T14:24:05Z",
+      "event_simpleName": "ProcessRollup2",
+      "ComputerName": "etl-01",
+      "UserName": "tomcat",
+      "ParentBaseFileName": "java",
+      "CommandLine": "sh -c echo '[key removed by sensor]' >> /home/tomcat/.ssh/authorized_keys"
+    },
+    {
+      "Timestamp": "2026-12-01T14:24:31Z",
+      "event_simpleName": "ProcessRollup2",
+      "ComputerName": "etl-01",
+      "UserName": "tomcat",
+      "ParentBaseFileName": "java",
+      "CommandLine": "sh -c (crontab -l; echo '[job removed by sensor]') | crontab -"
+    }
+  ],
+  "Description": "A service account gained a new SSH key and a new scheduled job within 26 seconds."
+}

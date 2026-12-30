@@ -31,7 +31,7 @@ import os
 import time
 from typing import Any
 
-from ...plugins.protocol import LLMResponse, QueryHints
+from ...plugins.protocol import LLMRefusal, LLMResponse, QueryHints
 from ..backends.base import DocumentPart, DocumentUnavailable
 from ..model_client import PROBE_PROMPT, LLMProbeResult, compose_prompt
 from ..providers import load_tier_specs, ping_budget
@@ -121,7 +121,7 @@ class AnthropicClient:
 
     def __init__(
         self,
-        model_id: str = "claude-opus-5-5",
+        model_id: str = "claude-opus-5-6",
         tier: str | None = None,
         api_key_env_var: str | None = "ANTHROPIC_API_KEY",
         max_retries: int = 3,
@@ -131,7 +131,7 @@ class AnthropicClient:
         """Initialize the Anthropic client.
 
         Args:
-            model_id: Model identifier, e.g. "claude-opus-5-5".
+            model_id: Model identifier, e.g. "claude-opus-5-6".
             tier: Tier this client is bound to, for capability lookups.
             api_key_env_var: Environment variable holding the key. One key
                 serves both tiers — this provider does not split keys by tier.
@@ -427,6 +427,14 @@ class AnthropicClient:
                 "content_filtered",
                 finish_reason=stop,
                 token_usage=usage,
+                model_version=getattr(message, "model", None),
+                refusal=LLMRefusal(
+                    stage="reply" if _text_of(message) else "prompt",
+                    reason=category,
+                    message=getattr(details, "explanation", None),
+                    explained=bool(category),
+                    request_id=getattr(message, "_request_id", None),
+                ),
             )
 
         return LLMResponse(

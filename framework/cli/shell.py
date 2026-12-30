@@ -14,9 +14,11 @@ import json
 import os
 import random
 import re
+import select
 import shlex
 import signal
 import sys
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -24,6 +26,8 @@ from pathlib import Path
 from typing import Any
 
 from ..logging.structured import get_logger, setup_logging, log_user_activity, log_llm_interaction, set_user_context
+from ..logging.refusal_log import REFUSAL_LOG, refusals_path, summarize_refusals
+from ..logging.turn_log import ENV_ENABLE as TESTLOG_ENV, TURN_LOG, Tee, format_summary
 from ..session.manager import SessionManager
 from ..session.models import Pillar, ToolExecution, ToolExecutionStatus
 from ..plugins.loader import PluginLoader, LoadedPlugin
@@ -237,7 +241,7 @@ _BANNERS = [
     | ____| | | | ____| \ | |_   _| |  \/  |_ _| |   | |
     |  _| | | | |  _| |  \| | | |   | |\/| || || |   | |
     | |___| |_| | |___| |\  | | |   | |  | || || |___| |___
-    |_____|\___/|_____|_| \_| |_|v0 |_|_1|_|_2_|_____|_____|
+    |_____|\___/|_____|_| \_| |_|v0 |_|_1|_|_3_|_____|_____|
 """,
     r"""
     ╔══════════════════════════════════════════════════════╗
@@ -247,7 +251,7 @@ _BANNERS = [
     ║  ██╔══╝  ╚██╗ ██╔╝██╔══╝  ██║╚██╗██║   ██║          ║
     ║  ███████╗ ╚████╔╝ ███████╗██║ ╚████║   ██║          ║
     ║  ╚══════╝  ╚═══╝  ╚══════╝╚═╝  ╚═══╝   ╚═╝          ║
-    ║              M  I  L  L    v0.1.2                   ║
+    ║              M  I  L  L    v0.1.3                   ║
     ╚══════════════════════════════════════════════════════╝
 """,
     r"""
@@ -256,12 +260,12 @@ _BANNERS = [
     / _ \ \ / / __|   | '_ \| | | |
    |  __/\ V /| |_    | | | | | | |
     \___| \_/  \__|   |_| |_|_|_|_|
-      event           mill v0.1.2
+      event           mill v0.1.3
 """,
     r"""
     ┌─────────────────────────────────────────┐
     │  ╺━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╸  │
-    │     E V E N T   M I L L   v0.1.2       │
+    │     E V E N T   M I L L   v0.1.3       │
     │   event record analysis platform       │
     │  ╺━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╸  │
     └─────────────────────────────────────────┘
@@ -270,12 +274,12 @@ _BANNERS = [
         ____                 __     __  ___ _  __  __
        / __/ _  __ ___  ___ / /_   /  |/  /(_)/ / / /
       / _/  | |/ // -_)/ _ / __/  / /|_/ // // / / /
-     /___/  |___/ \__//_//_\__/v0/_/  /1//_//2/ /_/
+     /___/  |___/ \__//_//_\__/v0/_/  /1//_//3/ /_/
 """,
     r"""
       .--.      .--.      .--.      .--.
      /    \    /    \    /    \    /    \
-    | EVNT |--| MILL |--| ver. |--|0.1.2 |
+    | EVNT |--| MILL |--| ver. |--|0.1.3 |
      \    /    \    /    \    /    \    /
       `--'      `--'      `--'      `--'
       upstream of the SIEM — analysis before commitment
@@ -284,7 +288,7 @@ _BANNERS = [
         .------------------------------------------------.
         |  EVENT  >--->  RECORDS  >--->  MILL            |
         |       \          |          /                  |
-        |        '---- analysis ----'            v0.1.2  |
+        |        '---- analysis ----'            v0.1.3  |
         '------------------------------------------------'
 """,
     r"""
@@ -293,7 +297,28 @@ _BANNERS = [
            /     '---------'       '---------'     \
           |       evidence in  ::  insight out     |
            \_______________________________________/
-                                v0.1.2
+                                v0.1.3
+""",
+    r"""
+               o                         o
+           .---+---.                 .---+---.
+           | [o o] |   event  >>>    | [^ ^] |
+           |  ===  |                 |  \_/  |
+         .-'-------'-.             .-'-------'-.
+        /|   EVENT   |\           /|   MILL    |\
+       (_|  v0.1.3   |_)         (_|  insight  |_)
+         '--\_/-\_/--'             '--\_/-\_/--'
+""",
+    r"""
+                  .----.
+           .-----( o  o )-----.        E V E N T   M I L L
+          /       '-..-'       \
+      .--'--.    .--''--.    .--'--.     v0.1.3
+      | }={ |    | [::] |    | }={ |
+      '-----'    '------'    '-----'
+     ==[log]====[alert]====[flow]====[report]==>
+      (o)     (o)     (o)     (o)     (o)     (o)
+          robots on the line, a person at the switch
 """,
 ]
 
@@ -367,6 +392,13 @@ class EventMillShell(cmd.Cmd):
         self._conversation_history: list[dict[str, str]] = []
         self._input_schema_cache: dict[str, dict[str, Any]] = {}
         self._last_file_listing: FileListing | None = None
+        # Last First Moves card and the alert behind it, for 'result'.
+        self._first_moves_last: dict[str, Any] | None = None
+        # Test log ('testlog on'): the stdout copy for the turn in progress.
+        self._turn_tee: Tee | None = None
+        self._turn_stdout: Any = None
+        if os.environ.get(TESTLOG_ENV, "").strip().lower() in ("1", "true", "on", "yes"):
+            TURN_LOG.enable()
         
         # Initialize storage resolver
         # In Cloud Run (K_SERVICE set), use GCS resolver; otherwise local
@@ -756,7 +788,7 @@ class EventMillShell(cmd.Cmd):
                 })
             if not models:
                 models.append({
-                    "id": "gemini-3.8-flash",
+                    "id": "gemini-helium",
                     "name": "Gemini (default)",
                     "tier": "light",
                     "env_var": "GEMINI_API_KEY",
@@ -841,6 +873,7 @@ class EventMillShell(cmd.Cmd):
         description = arg.strip() if arg else ""
         session = self.session_manager.new_session(description=description)
         self._conversation_history.clear()
+        self._first_moves_last = None
         
         # Initialize artifact registry for session
         self.artifact_registry = ArtifactRegistry(
@@ -875,6 +908,7 @@ class EventMillShell(cmd.Cmd):
         session = self.session_manager.load_session(session_id)
         if session:
             self._conversation_history.clear()
+            self._first_moves_last = None
             # Initialize artifact registry
             self.artifact_registry = ArtifactRegistry(
                 artifacts_path=self.workspace_path / "artifacts",
@@ -948,12 +982,13 @@ class EventMillShell(cmd.Cmd):
         Usage: pillar [pillar_name]
         
         Available pillars: log_analysis, network_forensics,
-        threat_modeling, cloud_investigation, risk_assessment
+        threat_modeling, cloud_investigation, risk_assessment,
+        incident_response
         """
         if not self.session_manager.get_current_session():
             print("  No active session. Use 'new' to create one.")
             return
-        
+
         pillar = arg.strip()
         if not pillar:
             # Show current pillar
@@ -992,6 +1027,10 @@ class EventMillShell(cmd.Cmd):
         })
         
         print(f"  Pillar set to: {pillar} ({len(tools)} tools available)")
+        if pillar == Pillar.INCIDENT_RESPONSE:
+            print("  Paste an alert straight in, any number of lines: it is read as")
+            print("  one alert, never as commands. Or type 'alert' first, then paste.")
+            print("  After the card's check, type 'result' and paste what you found.")
         self._update_prompt()
 
     def complete_pillar(self, text: str, line: str, begidx: int, endidx: int) -> list[str]:
@@ -1066,8 +1105,10 @@ class EventMillShell(cmd.Cmd):
     def do_export(self, arg: str) -> None:
         """Export session artifacts to the common storage bucket.
 
-        Writes to common/exports/<source_tool>/ by default — mirroring the
-        common/generated/ convention used by threat_report_analyzer.  On Cloud
+        One artifact goes to common/exports/<source_tool>/, mirroring the
+        common/generated/ convention used by threat_report_analyzer. --all puts
+        everything from this session in one folder named after the session, so
+        people sharing an instance never overwrite each other.  On Cloud
         Run this is the durable copy: the container's workspace/artifacts is
         ephemeral and disappears when the instance is recycled.
 
@@ -1077,17 +1118,23 @@ class EventMillShell(cmd.Cmd):
         artifact_id — ID from the 'artifacts' command (e.g. art_04d30b48)
         --all       — Export every tool-produced artifact in the session
                       (inputs you loaded from a bucket are skipped; they are
-                      already there).
-        subfolder   — Optional path appended inside exports/<source_tool>/.
+                      already there). 'export all' works too. If 'testlog'
+                      was on, this session's part of the log goes with them.
+        subfolder   — Optional path appended inside that folder.
                       Useful for tagging by incident (e.g. incident-2025-04).
 
         Destination layout:
           common/exports/<source_tool>/<filename>
           common/exports/<source_tool>/<subfolder>/<filename>   (with subfolder)
+          common/exports/<session>/[<subfolder>/]<filename>     (with --all)
+
+        <session> is the name you gave 'new' plus the session ID, for example
+        web-app-to-database-test_sess_3f9a1c2b4d5e.
 
         Examples:
           export art_04d30b48
           export art_04d30b48 incident-2025-04
+          export --all
           export --all crowdstrike-2026
 
         On Cloud Run, attack_path_visualizer outputs are exported automatically
@@ -1105,7 +1152,7 @@ class EventMillShell(cmd.Cmd):
             print("  Usage: export <artifact_id> [subfolder]  |  export --all [subfolder]")
             return
 
-        if parts[0] == "--all":
+        if parts[0] in ("--all", "all"):
             subfolder = parts[1] if len(parts) > 1 else None
             self._export_all(subfolder)
             return
@@ -1125,26 +1172,98 @@ class EventMillShell(cmd.Cmd):
         artifacts = self.session_manager.list_artifacts()
         produced = [a for a in artifacts if getattr(a, "source_tool", None)]
         skipped_inputs = len(artifacts) - len(produced)
+        folder = f"exports/{self._session_folder()}"
+        if subfolder:
+            folder = f"{folder}/{subfolder}"
         if not produced:
             print("  No tool-produced artifacts to export.")
             if skipped_inputs:
                 print(f"  ({skipped_inputs} loaded input(s) skipped — already in a bucket.)")
+            self._print_session_folder(self._export_session_testlog(folder))
             return
 
-        print(f"  Exporting {len(produced)} tool-produced artifact(s)"
-              + (f" to subfolder '{subfolder}'" if subfolder else "") + " ...")
+        print(f"  Exporting {len(produced)} tool-produced artifact(s) to {folder}/ ...")
         ok = 0
+        uri = None
+        sent: dict[str, str] = {}
         for a in produced:
             print(f"  {a.artifact_id} ({a.artifact_type}, {a.source_tool})")
-            if self._export_artifact(a, subfolder, indent="    "):
+            # Two different files with one name: the later keeps its artifact ID.
+            name = Path(a.file_path).name
+            if sent.setdefault(name, str(a.file_path)) != str(a.file_path):
+                name = f"{a.artifact_id}_{name}"
+            done = self._export_artifact(
+                a, None, indent="    ", folder=folder, filename=name
+            )
+            if done:
                 ok += 1
+                uri = done
         print(f"  Exported {ok}/{len(produced)}."
               + (f" {skipped_inputs} loaded input(s) skipped." if skipped_inputs else ""))
+        self._print_session_folder(self._export_session_testlog(folder) or uri)
+
+    def _print_session_folder(self, uri: str | None) -> None:
+        if not uri:
+            return
+        where = uri.rsplit("/", 1)[0]
+        print(f"  Session folder: {where}/")
+        if where.startswith("gs://"):
+            print(f'  Download it all: gcloud storage cp -r "{where}" .')
+
+    def _export_session_testlog(self, folder: str) -> str | None:
+        """Upload this session's test-log lines. Returns the last URI, or None."""
+        session = self.session_manager.get_current_session()
+        try:
+            found = TURN_LOG.session_lines(session.session_id)
+        except OSError as e:
+            print(f"  ✗ Test log could not be read: {e}")
+            return None
+        if not found:
+            print("  Test log: nothing logged for this session"
+                  + ("." if TURN_LOG.enabled else " ('testlog on' starts it)."))
+            return None
+        uri = None
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, lines in found.items():
+                part = Path(tmp) / f"testlog-{name}"
+                try:
+                    part.write_text("".join(lines), encoding="utf-8")
+                    resolved = self.storage_resolver.upload(
+                        local_path=part,
+                        filename=part.name,
+                        pillar=session.active_pillar or "log_analysis",
+                        workspace_folder=folder,
+                        target="common",
+                    )
+                    uri = resolved.uri
+                    print(f"  ✓ Test log: {uri} ({len(lines)} line(s))")
+                    log_user_activity("testlog_export", {"destination": uri})
+                except Exception as e:
+                    print(f"  ✗ Export of {part.name} failed: {e}")
+                    logger.error("Test log export failed: %s", e)
+        return uri
+
+    def _session_folder(self) -> str:
+        """A folder name for this session: what the user called it, plus its ID.
+
+        The ID keeps two people who chose the same name apart.
+        """
+        session = self.session_manager.get_current_session()
+        name = re.sub(r"[^a-z0-9]+", "-", (session.description or "").lower())
+        name = name[:60].strip("-")
+        return f"{name}_{session.session_id}" if name else session.session_id
 
     def _export_artifact(
-        self, artifact: Any, subfolder: str | None, indent: str = "  "
+        self,
+        artifact: Any,
+        subfolder: str | None,
+        indent: str = "  ",
+        folder: str | None = None,
+        filename: str | None = None,
     ) -> str | None:
         """Upload one artifact to common/exports/<source_tool>[/<subfolder>]/.
+
+        folder and filename replace that destination when given.
 
         Returns the destination URI, or None if the export did not happen.
         """
@@ -1154,7 +1273,7 @@ class EventMillShell(cmd.Cmd):
             return None
 
         source_tool = getattr(artifact, "source_tool", None) or "unknown"
-        dest_folder = f"exports/{source_tool}"
+        dest_folder = folder or f"exports/{source_tool}"
         if subfolder:
             dest_folder = f"{dest_folder}/{subfolder}"
 
@@ -1162,7 +1281,7 @@ class EventMillShell(cmd.Cmd):
         # since target="common" it won't be used for routing, but must be valid.
         session = self.session_manager.get_current_session()
         pillar = session.active_pillar or "log_analysis"
-        filename = local_path.name
+        filename = filename or local_path.name
         common_bucket = self.storage_resolver.config.common_bucket()
         print(f"{indent}Destination: {common_bucket}/{dest_folder}/{filename}")
         try:
@@ -2982,7 +3101,7 @@ class EventMillShell(cmd.Cmd):
         for plugin in plugins:
             m = plugin.manifest
             desc = m.description_short[:80] if m.description_short else "—"
-            invoke = f"run {m.tool_name}"
+            invoke = self.SHELL_ENTRY_POINTS.get(m.tool_name, f"run {m.tool_name}")
             if show_pillar:
                 print(f"  {m.display_name:30s} {invoke:30s} {m.pillar:20s} {m.stability:12s} {desc}")
             else:
@@ -3459,10 +3578,28 @@ class EventMillShell(cmd.Cmd):
         
         tool_name = parts[0]
         plugin = self.plugin_loader.get(tool_name)
+        TURN_LOG.set_tool(tool_name)
+        active = self.session_manager.get_current_session()
+        REFUSAL_LOG.set_context(
+            tool_name,
+            str(active.active_pillar) if active and active.active_pillar else None,
+        )
         
         if not plugin:
             print(f"  Tool not found: {tool_name}")
             return
+
+        # First Moves takes pasted alert text, not flags: route the forms an
+        # analyst actually types ('run first_moves', 'run first_moves <alert>')
+        # to the alert command instead of failing validation.
+        if tool_name == "first_moves":
+            rest = parts[1].strip() if len(parts) > 1 else ""
+            if not rest:
+                self.do_alert("")
+                return
+            if not rest.startswith(("{", "--")):
+                self._send_alert_text(rest.strip("'\""))
+                return
         
         # Parse payload — supports JSON object or --flag style arguments
         payload: dict[str, Any] = {}
@@ -3695,6 +3832,15 @@ class EventMillShell(cmd.Cmd):
                 print(f"  ✓ Completed successfully")
                 print(f"\n  Summary:\n  {summary}")
                 self._print_run_output(result, _artifacts_before)
+                if tool_name == "first_moves" and isinstance(result.result, dict) \
+                        and result.result.get("card"):
+                    self._first_moves_last = {
+                        "card": result.result["card"],
+                        "alert_text": payload.get("alert_text"),
+                        "alert_file": payload.get("alert_file"),
+                        "contained": payload.get("contained"),
+                        "posture": payload.get("posture"),
+                    }
                 self._auto_export_run_output(tool_name, _artifacts_before)
             else:
                 self.session_manager.complete_execution(
@@ -3732,6 +3878,466 @@ class EventMillShell(cmd.Cmd):
             
             print(f"  ✗ Error: {e}")
             logger.exception("Tool execution failed: %s", tool_name)
+
+    # -------------------------------------------------------------------
+    # First Moves: paste an alert
+    # -------------------------------------------------------------------
+
+    ALERT_MAX_CHARS = 65536
+    ALERT_TERMINATORS = (".", "END", "EOF")
+    # Tools whose shell entry point is a command rather than 'run <tool>'.
+    SHELL_ENTRY_POINTS = {"first_moves": "alert  (or just paste)"}
+    # A paste arrives as one burst; a line still waiting this soon after the
+    # previous one is part of it. Typing is far slower than this.
+    PASTE_FIRST_GAP_S = 0.05
+    PASTE_GAP_S = 0.4
+    # Prefixes an analyst may type on the first line of a paste.
+    _ALERT_PREFIX = re.compile(r"^(?:run\s+first_moves|first_moves|alert)\b\s*", re.I)
+    # A paste that starts with a whole command: its options are the analyst's own
+    # words, not part of the alert.
+    _PASTED_COMMAND = re.compile(
+        r"^(?:(?P<alert>(?:run\s+first_moves|first_moves|alert)\s+)"
+        r"(?=--(?:note|contained|posture|no-llm|file)\b)"
+        r"|(?P<result>result(?:\s+(?=--(?:from|contained|posture|no-llm)\b)|\s*$)))",
+        re.I,
+    )
+    # The closing quote must end a word, so an unclosed note cannot run on to the
+    # first quote inside a pasted JSON alert.
+    _NOTE = re.compile(
+        r"--note\s+(?:\"([^\"]*)\"(?=\s|$)|'([^']*)'(?=\s|$)"
+        r"|\u201c([^\u201d]*)\u201d(?=\s|$)|([^\s\"'\u201c]\S*))\s*(.*)$",
+        re.S,
+    )
+
+    def do_alert(self, arg: str) -> None:
+        """Paste an alert; get an assessment, the next check, and what to do now or hold.
+
+        In the incident_response pillar you can simply paste the alert at the
+        prompt: a multi-line paste is read as one alert, never as commands.
+
+        Usage:
+          alert                    then paste the alert (any number of lines); it
+                                   ends when the paste ends, or with a line holding
+                                   only '.' (or Ctrl-D)
+          alert <one line>         a short alert title or summary
+          alert --file <path|id>   a file on disk, or a loaded artifact id or name
+          alert --no-llm ...       pack rules only, no model call
+          alert --note "<text>" .. trusted context, e.g. "portal-web-01 already isolated".
+                                   Press Enter and paste the alert, or paste the
+                                   command and the alert together
+          alert --contained portal-web-01,peer-app-01 ...
+                                   what is already contained; a lower-confidence
+                                   card keeps it that way and never releases it
+          alert --posture high_alert ...
+                                   use settings your organisation defined for that
+                                   posture in policy.json; 'result' keeps it
+
+        The card is checked against the organisation's First Moves pack before
+        it prints. 'run first_moves' and 'first_moves' lead here too. After the
+        card's check, 'result' sends what you found for the next branch.
+        """
+        if not self.session_manager.get_current_session():
+            print("  No active session. Use 'new' to create one.")
+            return
+        if not self.plugin_loader.get("first_moves"):
+            print("  The first_moves tool is not loaded.")
+            return
+
+        raw = arg.strip()
+        use_llm = True
+        note = None
+        contained = None
+        posture = None
+        while True:
+            raw, names = self._take_contained_flag(raw)
+            contained = names or contained
+            raw, chosen = self._take_posture_flag(raw)
+            posture = chosen or posture
+            if chosen:
+                continue
+            if re.match(r"--no-llm(\s|$)", raw):
+                use_llm, raw = False, raw[len("--no-llm"):].strip()
+                continue
+            if re.match(r"--note(\s|$)", raw):
+                # Not shlex: POSIX splitting eats the backslashes of a Windows path
+                # in a following --file.
+                m = self._NOTE.match(raw)
+                if not m:
+                    print("  Nothing sent: the note needs a quote at both ends, and "
+                          "none inside it.")
+                    print('  Usage: alert --note "<text>" [--file <path|id>]')
+                    return
+                note = " ".join(next(g for g in m.groups()[:4] if g is not None).split())
+                raw = m.group(5).strip()
+                continue
+            if not names:
+                break
+
+        payload: dict[str, Any] = {"action": "respond", "use_llm": use_llm}
+        if note:
+            payload["analyst_note"] = note
+        if contained:
+            payload["contained"] = contained
+        if posture:
+            payload["posture"] = posture
+
+        if raw.startswith("--file"):
+            target = raw[len("--file"):].strip().strip("'\"")
+            path = self._resolve_alert_file(target)
+            if path is None:
+                print(f"  Cannot find '{target}' on disk or among loaded artifacts.")
+                print("  Load it first ('load <name>'), then 'alert --file <artifact id>'.")
+                return
+            payload["alert_file"] = str(path)
+            print(f"  Alert file: {path}")
+            self.do_run("first_moves " + json.dumps(payload))
+            return
+        if "\n" in raw:
+            text = self._summarise_capture(raw.split("\n"))
+        else:
+            text = raw if raw else self._capture_alert_paste()
+        if text is None:
+            return
+        self._send_alert_text(
+            text, use_llm=use_llm, note=note, contained=contained, posture=posture
+        )
+
+    def do_first_moves(self, arg: str) -> None:
+        """Same as 'alert': paste an alert and get First Moves."""
+        self.do_alert(arg)
+
+    def do_result(self, arg: str) -> None:
+        """Paste what the last First Moves check found; get the next branch.
+
+        Usage:
+          result                   then paste the check's output (any number of
+                                   lines); it ends like an alert paste does
+          result <one line>        e.g. result no child processes in 60 minutes
+          result --from host ...   the evidence came from the host's own logs (or
+                                   identity: sign-in logs, network: network logs,
+                                   org: a person or company record, such as a change
+                                   register, travel booking or the system's owner);
+                                   without it the result cannot justify isolating
+          result --contained portal-web-01 ...
+                                   what is contained now
+          result --posture normal ...
+                                   change the posture from here on
+          result --no-llm ...      pack rules only, no model call
+
+        The result is sent with the last card and its alert. It is treated as
+        evidence you report, never as instructions, and First Moves never claims
+        to have run the check itself. A bare paste at the prompt is always a new
+        alert; use 'result' for check output.
+        """
+        if not self.session_manager.get_current_session():
+            print("  No active session. Use 'new' to create one.")
+            return
+        last = self._first_moves_last
+        if not last:
+            print("  No First Moves card in this shell yet. Paste an alert first.")
+            return
+        raw, use_llm, contained, origin = arg.strip(), True, None, None
+        posture = None
+        while True:
+            raw, names = self._take_contained_flag(raw)
+            contained = names or contained
+            raw, chosen = self._take_posture_flag(raw)
+            posture = chosen or posture
+            if chosen:
+                continue
+            if re.match(r"--no-llm(\s|$)", raw):
+                use_llm, raw = False, raw[len("--no-llm"):].strip()
+                continue
+            flag = re.match(r"--from(?:[\s=-]+(\S+))?\s*(.*)$", raw, re.S)
+            if flag:
+                origin, raw = (flag.group(1) or "").lower(), flag.group(2).strip()
+                if origin not in ("host", "identity", "network", "org"):
+                    print("  Use --from host, --from identity, --from network or --from org.")
+                    return
+                continue
+            if not names:
+                break
+        contained = contained or last.get("contained")
+        posture = posture or last.get("posture")
+        if "\n" in raw:
+            text = self._summarise_capture(raw.split("\n"))
+        else:
+            text = raw if raw else self._capture_alert_paste(what="the check result")
+        if text is None:
+            return
+        TURN_LOG.add_input("check_result", text)
+        payload: dict[str, Any] = {
+            "action": "respond",
+            "use_llm": use_llm,
+            "check_result": text,
+            "prior_card": last["card"],
+        }
+        if last.get("alert_text"):
+            payload["alert_text"] = last["alert_text"]
+        elif last.get("alert_file"):
+            payload["alert_file"] = last["alert_file"]
+        if posture:
+            payload["posture"] = posture
+        if origin:
+            payload["check_result_from"] = origin
+        if contained:
+            payload["contained"] = contained
+        self.do_run("first_moves " + json.dumps(payload))
+
+    @staticmethod
+    def _take_contained_flag(raw: str) -> tuple[str, list[str] | None]:
+        """Pull a leading '--contained a,b' off the arguments."""
+        m = re.match(r"--contained\s+(\S+)\s*(.*)$", raw, re.S)
+        if not m:
+            return raw, None
+        names = [n.strip() for n in m.group(1).split(",") if n.strip()]
+        return m.group(2).strip(), names or None
+
+    @staticmethod
+    def _take_posture_flag(raw: str) -> tuple[str, str | None]:
+        """Pull a leading '--posture name' off the arguments."""
+        m = re.match(r"--posture[\s=]+([\w-]+)\s*(.*)$", raw, re.S)
+        return (m.group(2).strip(), m.group(1).lower()) if m else (raw, None)
+
+    def _send_alert_text(
+        self,
+        text: str,
+        use_llm: bool = True,
+        note: str | None = None,
+        contained: list[str] | None = None,
+        posture: str | None = None,
+    ) -> None:
+        """Run First Moves on alert text already in hand."""
+        TURN_LOG.add_input("alert", text)
+        if note:
+            TURN_LOG.add_input("note", note)
+        if not self.session_manager.get_current_session():
+            print("  No active session. Use 'new' to create one.")
+            return
+        payload: dict[str, Any] = {
+            "action": "respond",
+            "use_llm": use_llm,
+            "alert_text": text,
+        }
+        if note:
+            payload["analyst_note"] = note
+        if contained:
+            payload["contained"] = contained
+        if posture:
+            payload["posture"] = posture
+        self.do_run("first_moves " + json.dumps(payload))
+
+    def _resolve_alert_file(self, target: str) -> Path | None:
+        if not target:
+            return None
+        candidate = Path(target).expanduser()
+        if candidate.is_file():
+            return candidate
+        art_path = self.session_manager.get_artifact_path(target)
+        if art_path is not None and Path(art_path).is_file():
+            return Path(art_path)
+        for a in self.session_manager.list_artifacts():
+            if Path(a.file_path).name == target and Path(a.file_path).is_file():
+                return Path(a.file_path)
+        return None
+
+    def _read_capture_line(self) -> str | None:
+        """One raw line for capture mode; None at end of input."""
+        if self.use_rawinput:
+            try:
+                return input("")
+            except EOFError:
+                return None
+        line = self.stdin.readline()
+        if not line:
+            return None
+        return line.rstrip("\r\n")
+
+    def _stdin_has_data(self, timeout: float) -> bool:
+        """True when input is already waiting, i.e. the rest of a paste.
+
+        Works on a POSIX terminal (the web TTY): the tty keeps unread pasted
+        lines in the kernel, where select() sees them. Elsewhere it answers
+        False, and paste detection simply does not happen.
+        """
+        stream = sys.stdin if self.use_rawinput else self.stdin
+        if os.name == "nt":
+            return False
+        try:
+            fd = stream.fileno()
+            ready, _, _ = select.select([fd], [], [], timeout)
+        except (AttributeError, OSError, ValueError):
+            return False
+        return bool(ready)
+
+    def _paste_detection_available(self) -> bool:
+        stream = sys.stdin if self.use_rawinput else self.stdin
+        if os.name == "nt":
+            return False
+        try:
+            stream.fileno()
+        except (AttributeError, OSError, ValueError):
+            return False
+        return True
+
+    def _read_rest_of_paste(self, lines: list[str]) -> list[str]:
+        """Append every line still waiting from the same paste."""
+        size = sum(len(line) + 1 for line in lines)
+        capped = False
+        while self._stdin_has_data(self.PASTE_GAP_S):
+            line = self._read_capture_line()
+            if line is None:
+                break
+            size += len(line) + 1
+            if size > self.ALERT_MAX_CHARS:
+                if not capped:
+                    print(f"  ! Over {self.ALERT_MAX_CHARS} characters: the rest is ignored; "
+                          "use 'alert --file' for big exports.")
+                capped = True
+                continue
+            lines.append(line)
+        return lines
+
+    # Commands whose turn is written to turns.jsonl even with no model call:
+    # the analyst's requests, as opposed to housekeeping such as 'help'. A turn
+    # that called a model, or that sent pasted text, is always written.
+    TESTLOG_ANALYST_COMMANDS = frozenset({"alert", "result", "first_moves", "run", "ask"})
+    TESTLOG_SKIP = frozenset({"testlog", "exit", "quit", "EOF"})
+
+    def precmd(self, line: str) -> str:
+        """Open a test-log turn when the log is on, then check for a paste."""
+        self._turn_begin(line)
+        result = self._precmd_paste(line)
+        if result == "" and line.strip() and not self._PASTED_COMMAND.match(line.strip()):
+            TURN_LOG.set_command("<paste>")
+        return result
+
+    def postcmd(self, stop: bool, line: str) -> bool:
+        self._turn_finish()
+        return stop
+
+    def _turn_begin(self, line: str) -> None:
+        if self._turn_tee is not None:
+            # The previous turn never reached postcmd (Ctrl-C mid-command).
+            self._turn_finish()
+        REFUSAL_LOG.set_context(None, None)
+        if not TURN_LOG.enabled or not line.strip():
+            return
+        word = line.strip().split()[0]
+        if word in self.TESTLOG_SKIP:
+            return
+        session = self.session_manager.get_current_session()
+        pillar = session.active_pillar if session else None
+        TURN_LOG.begin(
+            line.split("\n")[0][:500],
+            str(pillar) if pillar else None,
+            session.session_id if session else None,
+        )
+        self._turn_stdout = sys.stdout
+        self._turn_tee = Tee(sys.stdout)
+        sys.stdout = self._turn_tee
+
+    def _turn_finish(self) -> None:
+        tee, self._turn_tee = self._turn_tee, None
+        if tee is None:
+            return
+        sys.stdout = self._turn_stdout
+        self._turn_stdout = None
+        current = TURN_LOG.current()
+        keep = False
+        if current:
+            command, has_inputs = current
+            word = command.split()[0] if command.strip() else ""
+            keep = has_inputs or word in self.TESTLOG_ANALYST_COMMANDS
+        summary = TURN_LOG.end(tee.getvalue(), keep=keep)
+        if summary:
+            print(f"  {format_summary(summary)}")
+
+    def _precmd_paste(self, line: str) -> str:
+        """Catch a multi-line paste before its lines run as commands."""
+        if line == "EOF" or not line.strip():
+            return line
+        if "\n" in line:
+            lines = line.split("\n")
+        elif self._stdin_has_data(self.PASTE_FIRST_GAP_S):
+            lines = self._read_rest_of_paste([line])
+        else:
+            return line
+        self._handle_paste(lines)
+        return ""
+
+    def _handle_paste(self, lines: list[str]) -> None:
+        """A paste reached the prompt: an alert in incident_response, else nothing."""
+        lines = [line.rstrip("\r") for line in lines]
+        command = self._PASTED_COMMAND.match(lines[0].strip())
+        if command:
+            name = "alert" if command.group("alert") else "result"
+            print(f"  Pasted {len(lines)} lines: read as '{name}' and what follows it.")
+            arg = "\n".join([lines[0].strip()[command.end():], *lines[1:]])
+            (self.do_alert if name == "alert" else self.do_result)(arg)
+            return
+        prefixed = self._ALERT_PREFIX.match(lines[0].strip())
+        if prefixed:
+            lines[0] = lines[0].strip()[prefixed.end():].strip().strip("'\"")
+        session = self.session_manager.get_current_session()
+        pillar = session.active_pillar if session else None
+        count = len([line for line in lines if line.strip()])
+        if pillar != Pillar.INCIDENT_RESPONSE and not prefixed:
+            print(f"  That was a paste of {count} lines; none of it was run as a command.")
+            print("  To analyse an alert: 'pillar incident_response', then paste it.")
+            return
+        print(f"  Pasted {count} lines: read as one alert, not as commands.")
+        text = self._summarise_capture(lines)
+        if text is not None:
+            self._send_alert_text(text)
+
+    def _capture_alert_paste(self, what: str = "the alert") -> str | None:
+        auto_end = self._paste_detection_available()
+        if auto_end:
+            print(f"  Paste {what} now. It ends when the paste ends "
+                  "(or a line holding only '.', or Ctrl-D).")
+        else:
+            print(f"  Paste {what} now. Finish with a line holding only '.' (or Ctrl-D).")
+        lines: list[str] = []
+        size = 0
+        capped = False
+        while True:
+            line = self._read_capture_line()
+            if line is None or line.strip() in self.ALERT_TERMINATORS:
+                break
+            if not capped:
+                size += len(line) + 1
+                if size > self.ALERT_MAX_CHARS:
+                    capped = True
+                    print(f"  ! Over {self.ALERT_MAX_CHARS} characters: the rest is ignored. "
+                          "Keep pasting or end with '.'; use 'alert --file' for big exports.")
+                else:
+                    lines.append(line)
+            if auto_end and lines and not self._stdin_has_data(self.PASTE_GAP_S):
+                break
+        text = "\n".join(lines).strip("\n")
+        if not text.strip():
+            print("  Nothing captured.")
+            return None
+        first_word = text.strip().split()[0].lower()
+        if len(lines) == 1 and hasattr(self, f"do_{first_word}") \
+                and first_word not in ("alert", "result"):
+            print(f"  That looks like the shell command '{first_word}', not an alert. Nothing sent.")
+            return None
+        return self._summarise_capture(lines)
+
+    def _summarise_capture(self, lines: list[str]) -> str | None:
+        """Report what was captured and return the alert text, or None if empty."""
+        text = "\n".join(lines).strip("\n")
+        if not text.strip():
+            print("  Nothing captured.")
+            return None
+        longest = max(len(line) for line in lines)
+        print(f"  Captured {len(lines)} line(s), {len(text)} chars (longest line {longest}).")
+        if longest in (4095, 4096):
+            print("  ! A line is exactly 4095/4096 chars: the terminal may have cut it. "
+                  "Use 'alert --file' if the card looks incomplete.")
+        return text
 
     def _print_run_output(self, result: Any, artifacts_before: set[str]) -> None:
         """Show the full rendered output and the files a run produced.
@@ -3848,6 +4454,11 @@ class EventMillShell(cmd.Cmd):
         """
         workspace = Path(os.environ.get("EVENTMILL_WORKSPACE", "./workspace"))
         output_dir = workspace / "artifacts"
+        # Per session: the name below is only unique to the second, and several
+        # people can share one instance.
+        session = self.session_manager.get_current_session()
+        if session:
+            output_dir = output_dir / session.session_id
         output_dir.mkdir(parents=True, exist_ok=True)
 
         artifact_type = artifacts_produced[0] if artifacts_produced else "json_events"
@@ -4927,6 +5538,120 @@ class EventMillShell(cmd.Cmd):
         
         return "\n".join(parts)
     
+    def do_testlog(self, arg: str) -> None:
+        """Log each turn's model cost and timing, and the analyst's input and output.
+
+        Usage: testlog [on | off | status | export [subfolder]]
+
+        For evaluating test cases: one switch turns on two files in
+        <workspace>/logs/testlog/ (or EVENTMILL_TESTLOG_DIR):
+
+          costs.jsonl  one line per model call (timestamp, request_id, model,
+                       tier, tokens in and out, estimated cost, seconds), then
+                       one "turn" line with the turn's totals
+          turns.jsonl  one line per analyst turn: the command, what was pasted,
+                       and everything printed back
+
+        request_id joins the two files and is printed after each turn. Costs
+        are estimates at standard rates from the provider manifests; a model
+        with no price shows cost unknown. The log records only: judging
+        whether an answer was right is the tester's job.
+
+        EVENTMILL_TESTLOG=1 turns it on at start. On Cloud Run the workspace
+        is lost when the instance recycles. 'export --all' sends this session's
+        lines with its other files; 'testlog export' copies both whole files,
+        every session's lines included, to the common bucket under testlogs/.
+        """
+        parts = arg.split()
+        action = parts[0].lower() if parts else "status"
+        if action == "on":
+            directory = TURN_LOG.enable()
+            costs, turns = TURN_LOG.paths()
+            print(f"  Test log on. Writing to {directory}")
+            print(f"    {costs.name}  model calls and turn totals")
+            print(f"    {turns.name}  your input and the shell's output, per turn")
+            print("  Pasted alerts are incident data: these files hold them in full.")
+            log_user_activity("testlog_on", {"directory": str(directory)})
+        elif action == "off":
+            TURN_LOG.disable()
+            print("  Test log off. Files kept.")
+            log_user_activity("testlog_off")
+        elif action == "status":
+            self._testlog_status()
+        elif action == "export":
+            self._testlog_export(parts[1] if len(parts) > 1 else None)
+        else:
+            print("  Usage: testlog [on | off | status | export [subfolder]]")
+
+    def _testlog_status(self) -> None:
+        costs, turns = TURN_LOG.paths()
+        print(f"  Test log: {'on' if TURN_LOG.enabled else 'off'}")
+        print(f"  Directory: {TURN_LOG.directory}")
+        refusals = summarize_refusals()
+        if refusals:
+            print(f"  Model refusals (always recorded): {refusals_path()}")
+            for label, count in refusals[:10]:
+                print(f"    {count:>4}  {label}")
+        totals = {"turns": 0, "calls": 0, "in": 0, "out": 0, "cost": 0.0, "unpriced": 0}
+        if costs.is_file():
+            with open(costs, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if row.get("kind") == "turn":
+                        totals["turns"] += 1
+                    elif row.get("kind") == "call":
+                        totals["calls"] += 1
+                        totals["in"] += int(row.get("input_tokens") or 0)
+                        totals["out"] += int(row.get("output_tokens") or 0)
+                        if row.get("cost_usd") is None:
+                            totals["unpriced"] += 1
+                        else:
+                            totals["cost"] += float(row["cost_usd"])
+        if not totals["turns"] and not totals["calls"]:
+            print("  Nothing logged yet.")
+            return
+        print(f"  Logged: {totals['turns']} turn(s), {totals['calls']} model call(s), "
+              f"{totals['in']:,} in / {totals['out']:,} out tokens, "
+              f"~${totals['cost']:.4f}"
+              + (f" ({totals['unpriced']} call(s) unpriced)" if totals["unpriced"] else ""))
+        print(f"  Files: {costs}")
+        print(f"         {turns}")
+
+    def _testlog_export(self, subfolder: str | None) -> None:
+        if not self.storage_resolver:
+            print("  Storage resolver not initialized; the files are local:")
+            for path in TURN_LOG.paths():
+                print(f"    {path}")
+            return
+        present = [
+            p for p in (*TURN_LOG.paths(), refusals_path()) if p.is_file()
+        ]
+        if not present:
+            print("  Nothing logged yet.")
+            return
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        folder = "testlogs" + (f"/{subfolder}" if subfolder else "")
+        session = self.session_manager.get_current_session()
+        pillar = (session.active_pillar if session else None) or "log_analysis"
+        for path in present:
+            filename = f"{stamp}-{path.name}"
+            try:
+                resolved = self.storage_resolver.upload(
+                    local_path=path,
+                    filename=filename,
+                    pillar=pillar,
+                    workspace_folder=folder,
+                    target="common",
+                )
+                print(f"  ✓ Uploaded: {resolved.uri}")
+                log_user_activity("testlog_export", {"destination": resolved.uri})
+            except Exception as e:
+                print(f"  ✗ Export of {path.name} failed: {e}")
+                logger.error("Test log export failed: %s", e)
+
     def do_llm_history(self, arg: str) -> None:
         """Show conversation history with the LLM.
 
@@ -5033,6 +5758,16 @@ class EventMillShell(cmd.Cmd):
             print("  Most arguments are easier as flags:")
             print("    run <tool_name> --key value")
             print("  'tools' lists the tool names; 'help <tool_name>' lists its arguments.")
+            return
+        session = self.session_manager.get_current_session()
+        if session and session.active_pillar == Pillar.INCIDENT_RESPONSE:
+            if len(stripped.split()) >= 4:
+                print("  Read as a one-line alert (pillar incident_response). "
+                      "Shell commands: 'help'.")
+                self._send_alert_text(stripped)
+                return
+            print(f"  Unknown command: {stripped.split()[0]}")
+            print("  To analyse an alert, paste it here, or: alert <one line>")
             return
         print(f"  Unknown command: {stripped.split()[0]}")
         print("  Type 'help' for available commands.")
