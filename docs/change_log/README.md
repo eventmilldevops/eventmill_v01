@@ -38,6 +38,7 @@ All are accepted. Entries say what changed; these say why, and what would reopen
 
 | Date | Entry | What landed |
 |---|---|---|
+| 12-29 | [2026-12-29-cloud-install-cleanup](2026-12-29-cloud-install-cleanup.md) | The quick test deploy refuses to run without a model key and a real password. Setup creates a bucket for every pillar. References to the private branch and workspace removed |
 | 12-29 | [2026-12-29-anthropic-and-openai-models](2026-12-29-anthropic-and-openai-models.md) | Claude 5.6, and GPT-6.2 Sol with GPT-6.3 Astra. `openai_cyber` stays on older models that a Daybreak Blue approval reaches. Version 0.1.3 throughout, and two robot banners. Both tiers of four providers answered a live ping |
 | 12-29 | [2026-12-29-foundation-probe-and-agents-notes](2026-12-29-foundation-probe-and-agents-notes.md) | The standalone model probe reads the provider files and is labelled an experiment. AGENTS.md describes the current state |
 | 12-29 | [2026-12-29-first-moves-readme-history](2026-12-29-first-moves-readme-history.md) | READMEs describe First Moves 0.6.0 only. The older rules are kept here, with what replaced each. Documentation only |

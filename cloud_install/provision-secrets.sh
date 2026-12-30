@@ -1,6 +1,6 @@
 #!/bin/bash
 # =============================================================================
-# Event Mill v0.1.0 — Secret Manager Value Provisioning
+# Event Mill — Secret Manager Value Provisioning
 # =============================================================================
 #
 # Interactively sets the real values for secrets created by
@@ -30,7 +30,7 @@ set -e
 
 PROJECT_ID="${GOOGLE_CLOUD_PROJECT:-your-project-id}"
 
-echo "🔐 Event Mill v0.1.0 — Secret Value Provisioning"
+echo "🔐 Event Mill — Secret Value Provisioning"
 echo "=================================================="
 echo "Project: ${PROJECT_ID}"
 echo ""

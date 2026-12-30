@@ -27,7 +27,7 @@ nano ~/.eventmill/versions/v03.env      # set project, region, branch
 ## Every time: a fresh shell, source, then run
 
 ```bash
-cd ~/eventmill_v03 && git checkout first-moves-prototype && git pull
+cd ~/eventmill_v01 && git checkout your-branch && git pull   # the branch in v03.env
 source ~/.eventmill/versions/v03.env
 
 DRY_RUN=1 bash cloud_install/version/provision-version.sh v03

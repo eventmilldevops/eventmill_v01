@@ -12,7 +12,7 @@ terminal (ttyd) on Cloud Run.
 
 ## Where the work stands — 2026-12-29
 
-Version 0.1.3, branch `first-moves-prototype`. **Five providers can bind
+Version 0.1.3, on `main`. **Five providers can bind
 concurrently, a tool can be pointed at any of them, and First Moves 0.6.0 is a
 beta**: no further changes to it until it has been tried in the real world and
 with other models. This section is current state only; how it got here is in

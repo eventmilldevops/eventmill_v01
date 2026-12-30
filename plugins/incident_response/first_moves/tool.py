@@ -16,8 +16,7 @@ Actions:
   check_pack     list gaps in the pack (no LLM)
   pack_template  copy the current pack to a folder for an organisation to edit
 
-Design: docs/specs/incident_assist_design.md in the eventmill_v03 workspace,
-sections 3, 4.3, 5 and 7.
+Design: docs/adr/0002 to 0006.
 """
 
 from __future__ import annotations

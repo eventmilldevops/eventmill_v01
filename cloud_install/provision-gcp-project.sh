@@ -88,7 +88,18 @@ AR_REPO="${EVENTMILL_AR_REPO:-eventmill}"
 SERVICE_NAME="event-mill"
 DRY_RUN="${DRY_RUN:-0}"
 
-PILLAR_SLUGS=(log-analysis network-forensics threat-modeling)
+# Read from the runtime resolver, so a pillar added in code gets its bucket.
+RESOLVER_PY="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/framework/cloud/resolver.py"
+PILLAR_SLUGS=()
+if [ -f "${RESOLVER_PY}" ]; then
+    mapfile -t PILLAR_SLUGS < <(sed -n '/^PILLAR_SLUGS/,/^}/p' "${RESOLVER_PY}" \
+        | grep -o '"[a-z0-9-]*"' | tr -d '"')
+fi
+if [ "${#PILLAR_SLUGS[@]}" -eq 0 ]; then
+    echo "ERROR: no pillar slugs found in ${RESOLVER_PY}."
+    echo "       Is this a complete Event Mill checkout?"
+    exit 1
+fi
 COMMON_FOLDERS=(mitre capec cisa vendor_advisories threat_actors campaigns vulnerabilities)
 # Every secret Event Mill can mount is provisioned here, whether or not the
 # operator uses it. Gemini takes two — the tiers are keyed separately so bulk

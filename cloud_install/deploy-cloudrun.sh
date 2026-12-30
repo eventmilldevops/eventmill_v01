@@ -1,6 +1,10 @@
 #!/bin/bash
-# Event Mill v0.1.0 - Cloud Run Deployment Script
+# Event Mill - QUICK TEST deployment to Cloud Run
 # Deploys ttyd web terminal accessible via HTTPS on port 443
+#
+# The normal installer is deploy-cloudrun-secrets.sh. This one reads neither
+# Secret Manager nor ~/.eventmill/deploy.env, only what you export, and stops
+# if no model key or no web terminal password is set.
 #
 # Usage:
 #   export GOOGLE_CLOUD_PROJECT="your-project-id"
@@ -17,6 +21,10 @@
 #   export OPENAI_API_KEY="your-key"        # (optional)
 #   export OPENAI_CYBER_API_KEY="your-key"  # (optional, openai_cyber)
 #   export ANTHROPIC_CYBER_API_KEY="your-key"  # (optional, anthropic_cyber: CVP workspace)
+#
+#   # Web terminal login. The URL is public, so the password is required.
+#   export TTYD_USERNAME="analyst"          # (optional, default admin)
+#   export TTYD_PASSWORD="a-long-password"
 #
 #   bash cloud_install/deploy-cloudrun.sh
 #
@@ -41,11 +49,14 @@ SERVICE_NAME="event-mill"
 AR_REPO="${EVENTMILL_AR_REPO:-eventmill}"
 IMAGE_NAME="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE_NAME}"
 
-echo "⚙ Event Mill v0.1.0 — Cloud Run Deployment"
+echo "⚙ Event Mill — QUICK TEST deployment (keys in plain environment variables)"
 echo "============================================="
+echo "For a normal install use: bash cloud_install/deploy-cloudrun-secrets.sh"
+echo ""
 echo "Project:  ${PROJECT_ID}"
 echo "Region:   ${REGION}"
 echo "Service:  ${SERVICE_NAME}"
+echo "Buckets:  ${EVENTMILL_BUCKET_PREFIX:-${PROJECT_ID}-eventmill}-*"
 echo ""
 
 if [ "${PROJECT_ID}" = "your-project-id" ]; then
@@ -58,6 +69,32 @@ fi
 if [ -z "${REGION}" ]; then
     echo "ERROR: Set CLOUD_RUN_REGION before running this script."
     echo "  It must match the region you provisioned in."
+    exit 1
+fi
+
+# Checked before anything is changed or built. Without these the result is a
+# public terminal with a known password, or one with no model behind it.
+LLM_KEY_VARS=(GEMINI_FLASH_API_KEY GEMINI_PRO_API_KEY ANTHROPIC_API_KEY
+              OPENAI_API_KEY OPENAI_CYBER_API_KEY ANTHROPIC_CYBER_API_KEY)
+MISSING=0
+KEYS_SET=0
+for var in "${LLM_KEY_VARS[@]}"; do
+    case "${!var:-}" in ""|placeholder) ;; *) KEYS_SET=$((KEYS_SET + 1)) ;; esac
+done
+if [ "${KEYS_SET}" -eq 0 ]; then
+    echo "ERROR: No model key is set. Export at least one of:"
+    printf '         %s\n' "${LLM_KEY_VARS[@]}"
+    MISSING=1
+fi
+case "${TTYD_PASSWORD:-}" in
+    ""|changeme|placeholder)
+        echo "ERROR: Set TTYD_PASSWORD to a real password. The web terminal is public."
+        MISSING=1 ;;
+esac
+if [ "${MISSING}" -ne 0 ]; then
+    echo ""
+    echo "Nothing was built or deployed. Keys already in Secret Manager? Run this instead:"
+    echo "  bash cloud_install/deploy-cloudrun-secrets.sh"
     exit 1
 fi
 
@@ -123,27 +160,11 @@ key_state() {
     # $1 = env var name
     if [ -n "${!1:-}" ]; then echo "set"; else echo "not set"; fi
 }
-for var in GEMINI_FLASH_API_KEY GEMINI_PRO_API_KEY ANTHROPIC_API_KEY \
-           OPENAI_API_KEY OPENAI_CYBER_API_KEY ANTHROPIC_CYBER_API_KEY; do
+for var in "${LLM_KEY_VARS[@]}"; do
     printf '   %-22s %s\n' "${var}" "$(key_state "${var}")"
 done
 
-if [ -z "${GEMINI_FLASH_API_KEY:-}" ] && [ -z "${GEMINI_PRO_API_KEY:-}" ] \
-   && [ -z "${GEMINI_API_KEY:-}" ]; then
-    echo ""
-    echo "   ⚠  No Gemini key set. Gemini is currently the ONLY provider the"
-    echo "      runtime binds, so 'connect' will find no models."
-fi
-
-if [ -n "${ANTHROPIC_API_KEY:-}" ] || [ -n "${OPENAI_API_KEY:-}" ]; then
-    echo ""
-    echo "   ℹ  Anthropic / OpenAI keys are carried into the container, but the"
-    echo "      runtime does not bind them yet — model discovery still reads"
-    echo "      only framework/llm/providers/gcp_gemini.json. Until the"
-    echo "      provider registry lands, verify them with 'printenv' in the"
-    echo "      terminal, not with 'models' or 'connect'."
-    echo "      Plan: docs/specs/multi_provider_llm_clients.md (Stages 2 and 5)"
-fi
+echo "   Check them after the deploy with 'providers probe' in the terminal."
 
 # ---------------------------------------------------------------------------
 # Step 2: Build the container image
@@ -190,7 +211,7 @@ gcloud run deploy "${SERVICE_NAME}" \
     --set-env-vars="EVENTMILL_NATIVE_S_PER_PAGE=${EVENTMILL_NATIVE_S_PER_PAGE:-}" \
     --set-env-vars="EVENTMILL_NATIVE_S_PER_CANDIDATE=${EVENTMILL_NATIVE_S_PER_CANDIDATE:-}" \
     --set-env-vars="TTYD_USERNAME=${TTYD_USERNAME:-admin}" \
-    --set-env-vars="TTYD_PASSWORD=${TTYD_PASSWORD:-changeme}" \
+    --set-env-vars="TTYD_PASSWORD=${TTYD_PASSWORD}" \
     --allow-unauthenticated
 
 # Note: For authenticated access, replace --allow-unauthenticated with:
